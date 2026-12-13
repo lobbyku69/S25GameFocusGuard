@@ -61,6 +61,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var appListContainer: LinearLayout
 
     private lateinit var switchExtreme: SwitchCompat
+    private lateinit var scaleBtn100: TextView
+    private lateinit var scaleBtn85: TextView
+    private lateinit var scaleBtn75: TextView
+    private lateinit var switchWifiScanDns: SwitchCompat
+    private lateinit var switchSyncSweeper: SwitchCompat
     private lateinit var switchBrightness: SwitchCompat
     private lateinit var brightnessLabel: TextView
     private lateinit var brightnessSeek: SeekBar
@@ -78,14 +83,14 @@ class MainActivity : AppCompatActivity() {
         if (result.resultCode == RESULT_OK) {
             executeBoostAndVpn()
         } else {
-            Toast.makeText(this, "Izin VPN lokal wajib disetujui untuk memblokir internet aplikasi lain.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Izin VPN lokal wajib disetujui untuk memblokir data internet aplikasi lain.", Toast.LENGTH_LONG).show()
         }
     }
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val running = intent?.getBooleanExtra(GameFirewallVpnService.EXTRA_IS_RUNNING, false) ?: false
-            updateFocusUi(running)
+            updateFocusUi(running || ProfileStore.isExtremeApplied(this@MainActivity))
         }
     }
 
@@ -102,7 +107,7 @@ class MainActivity : AppCompatActivity() {
         buildProHudUi()
         restoreSavedProfile()
         refreshTelemetry()
-        updateFocusUi(GameFirewallVpnService.isRunning)
+        updateFocusUi(GameFirewallVpnService.isRunning || ProfileStore.isExtremeApplied(this))
 
         LocalAdbEngine.startDiscovery(this) {
             runOnUiThread { updateAdbStatusUi() }
@@ -118,7 +123,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             registerReceiver(stateReceiver, filter)
         }
-        updateFocusUi(GameFirewallVpnService.isRunning)
+        updateFocusUi(GameFirewallVpnService.isRunning || ProfileStore.isExtremeApplied(this))
         checkAdbSilently()
         refreshTelemetry()
     }
@@ -164,10 +169,11 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#070B14"))
         }
 
+        // --- BOTTOM STICKY BAR (TOMBOL AKTIFKAN & TOMBOL MATIKAN SELALU TERSEDIA) ---
         val bottomBar = LinearLayout(this).apply {
             id = View.generateViewId()
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 22, 40, 32)
+            setPadding(40, 20, 40, 30)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0D1322"))
                 setStroke(2, Color.parseColor("#1E293B"))
@@ -188,26 +194,26 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(Color.parseColor("#22D3EE"), Color.parseColor("#38BDF8"))
-            ).apply { cornerRadius = 28f }
+            ).apply { cornerRadius = 26f }
             setOnClickListener { prepareAndStart() }
         }
 
         btnRestoreAction = Button(this).apply {
-            text = "■ MATIKAN BLOKIR & PULIHKAN SISTEM"
-            textSize = 13.5f
+            text = "■ MATIKAN SEMUA TWEAK & PULIHKAN (TANPA RESTART)"
+            textSize = 12.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            visibility = View.GONE
+            setTextColor(Color.parseColor("#FCA5A5"))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#DC2626"))
-                cornerRadius = 28f
+                setColor(Color.parseColor("#2A1215"))
+                cornerRadius = 26f
+                setStroke(2, Color.parseColor("#DC2626"))
             }
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = 14 }
             layoutParams = lp
-            setOnClickListener { stopFocusMode() }
+            setOnClickListener { stopAndRestoreEverything() }
         }
 
         bottomBar.addView(btnPrimaryAction)
@@ -241,7 +247,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val badgeText = TextView(this).apply {
-            text = "GALAXY S25 ULTRA • ONE-CLICK ENGINE"
+            text = "GALAXY S25 ULTRA • 5G / DATA EDITION v5.0"
             textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#22D3EE"))
@@ -341,7 +347,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(adbCard)
 
         // --- HERO GAME SELECTOR CARD ---
-        content.addView(sectionLabel("1. TARGET GAME UTAMA (0 MS TAMBAHAN PING)"))
+        content.addView(sectionLabel("1. TARGET GAME UTAMA (100% BANDWIDTH 5G/4G)"))
         val heroCard = createCard("#11192C", "#22D3EE", 8).apply {
             setOnClickListener { showGamePickerDialog() }
         }
@@ -388,7 +394,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(heroCard)
 
         // --- ZERO-PING NETWORK BLOCKER CARD ---
-        content.addView(sectionLabel("2. PEMBLOKIR INTERNET APLIKASI LAIN"))
+        content.addView(sectionLabel("2. BLOKIR DATA SELULER APLIKASI LAIN"))
         val netCard = createCard("#0F172A", "#1E293B", 8)
 
         val tabRow = LinearLayout(this).apply {
@@ -454,30 +460,95 @@ class MainActivity : AppCompatActivity() {
         netCard.addView(customListWrapper)
         content.addView(netCard)
 
-        // --- EXTREME UNTHROTTLED & DISPLAY CARDS ---
-        content.addView(sectionLabel("3. PERFORMA PUNCAK & KONTROL LAYAR"))
+        // --- EXTREME UNTHROTTLED, RENDER SCALE & MOBILE DATA TUNING ---
+        content.addView(sectionLabel("3. PERFORMA PUNCAK, SKALA RENDER & DATA 5G/4G"))
 
         val extremeCard = createCard("#1F1012", "#F97316", 8)
         switchExtreme = SwitchCompat(this).apply {
-            text = "EXTREME UNTHROTTLED (Abaikan Panas)"
-            textSize = 14f
+            text = "EXTREME UNTHROTTLED (CPU/GPU Puncak + Bypass Suhu OS)"
+            textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#FDBA74"))
             setOnCheckedChangeListener { _, checked -> ProfileStore.setExtremeMode(this@MainActivity, checked) }
         }
         val extremeDesc = TextView(this).apply {
-            text = "Kunci CPU/GPU puncak, nonaktifkan thermal throttling OS, kunci layar 120Hz konstan, animasi 0x, & hentikan paksa aplikasi terblokir."
+            text = "Mengunci frekuensi puncak CPU/GPU, menonaktifkan thermal throttling OS, mengunci 120Hz konstan, animasi 0x, & membekukan aplikasi terblokir."
             textSize = 11.5f
             setTextColor(Color.parseColor("#FED7AA"))
-            setPadding(0, 8, 0, 0)
+            setPadding(0, 8, 0, 18)
         }
+
+        val scaleLabel = TextView(this).apply {
+            text = "Skala Render Internal Game (Ringankan GPU & Panas 5G):"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 10)
+        }
+        val scaleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(6, 6, 6, 6)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#11090A"))
+                cornerRadius = 18f
+            }
+        }
+        scaleBtn100 = createScalePill("100% Native") { setRenderScaleChoice(100) }
+        scaleBtn85 = createScalePill("85% Pro (Rekomendasi)") { setRenderScaleChoice(85) }
+        scaleBtn75 = createScalePill("75% Ultra") { setRenderScaleChoice(75) }
+        scaleRow.addView(scaleBtn100)
+        scaleRow.addView(scaleBtn85)
+        scaleRow.addView(scaleBtn75)
+
         extremeCard.addView(switchExtreme)
         extremeCard.addView(extremeDesc)
+        extremeCard.addView(scaleLabel)
+        extremeCard.addView(scaleRow)
         content.addView(extremeCard)
 
+        // --- ANTI-PING SPIKE 5G/4G & ANTI-STUTTER CARD ---
+        val mobileOptCard = createCard("#0F172A", "#1E293B", 18)
+        switchWifiScanDns = SwitchCompat(this).apply {
+            text = "Matikan Wi-Fi Scan Latar & Pakai DNS 1.1.1.1"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
+            setOnCheckedChangeListener { _, checked -> ProfileStore.setDisableWifiScan(this@MainActivity, checked); ProfileStore.setGamingDns(this@MainActivity, checked) }
+        }
+        val wifiScanDesc = TextView(this).apply {
+            text = "Mencegah sistem memindai Wi-Fi tersembunyi saat Anda bermain memakai data seluler 5G/4G."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 4, 0, 16)
+        }
+
+        switchSyncSweeper = SwitchCompat(this).apply {
+            text = "Bekukan Auto-Sync & Sapu RAM Tiap 60 Detik"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#34D399"))
+            setOnCheckedChangeListener { _, checked ->
+                ProfileStore.setSyncFreeze(this@MainActivity, checked)
+                ProfileStore.setAutoSweeper(this@MainActivity, checked)
+            }
+        }
+        val syncDesc = TextView(this).apply {
+            text = "Menahan sinkronisasi cloud & mematikan ulang aplikasi yang mencoba bangun di tengah pertandingan."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 4, 0, 0)
+        }
+
+        mobileOptCard.addView(switchWifiScanDns)
+        mobileOptCard.addView(wifiScanDesc)
+        mobileOptCard.addView(switchSyncSweeper)
+        mobileOptCard.addView(syncDesc)
+        content.addView(mobileOptCard)
+
+        // --- ANTI-DIM DISPLAY LOCK CARD ---
         val brightCard = createCard("#0C1926", "#0284C7", 18)
         switchBrightness = SwitchCompat(this).apply {
-            text = "ANTI-DIM DISPLAY LOCK (Tanpa Wi-Fi)"
+            text = "ANTI-DIM DISPLAY LOCK (Anti-Redup)"
             textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#7DD3FC"))
@@ -513,6 +584,7 @@ class MainActivity : AppCompatActivity() {
         brightCard.addView(brightnessSeek)
         content.addView(brightCard)
 
+        // --- DND & AUTO LAUNCH CARD ---
         val extraCard = createCard("#0F172A", "#1E293B", 18)
         switchDnd = SwitchCompat(this).apply {
             text = "Mode Jangan Ganggu (Blokir notifikasi pop-up)"
@@ -534,18 +606,47 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootLayout)
     }
 
+    private fun createScalePill(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(8, 16, 8, 16)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun setRenderScaleChoice(percent: Int) {
+        ProfileStore.setRenderScale(this, percent)
+        val pills = listOf(100 to scaleBtn100, 85 to scaleBtn85, 75 to scaleBtn75)
+        pills.forEach { (pct, view) ->
+            if (pct == percent) {
+                view.setTextColor(Color.parseColor("#06101D"))
+                view.background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#FB923C"))
+                    cornerRadius = 14f
+                }
+            } else {
+                view.setTextColor(Color.parseColor("#FED7AA"))
+                view.background = null
+            }
+        }
+    }
+
     private fun oneClickConnectEngine() {
-        Toast.makeText(this, "Menyambungkan engine tanpa kode...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Menyambungkan engine...", Toast.LENGTH_SHORT).show()
         thread {
             val ok = LocalAdbEngine.testConnection(applicationContext)
             runOnUiThread {
                 updateAdbStatusUi()
                 if (ok) {
-                    Toast.makeText(this, "Engine terhubung (1-Klik Berhasil)!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Engine terhubung! Siap dipakai di Wi-Fi maupun 5G/4G.", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(
                         this,
-                        "Nyalakan 'Debugging nirkabel' di Opsi Pengembang, lalu kembali ke aplikasi ini.",
+                        "Nyalakan 'Debugging nirkabel' sebentar di Opsi Pengembang untuk mengunci jalur 5G.",
                         Toast.LENGTH_LONG
                     ).show()
                     openDeveloperOptions()
@@ -558,17 +659,14 @@ class MainActivity : AppCompatActivity() {
         try {
             startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
         } catch (_: Throwable) {
-            try {
-                startActivity(Intent(Settings.ACTION_SETTINGS))
-            } catch (_: Throwable) {
-            }
+            try { startActivity(Intent(Settings.ACTION_SETTINGS)) } catch (_: Throwable) {}
         }
     }
 
     private fun showFirstTimeSetupDialog() {
         val options = arrayOf(
             "1. Tanpa Kode Sama Sekali (1x via Kabel PC: adb tcpip 5555)",
-            "2. Tanpa PC (Pairing Nirkabel 1x Saja)"
+            "2. Tanpa PC (Pairing Nirkabel 1x Saja via Wi-Fi / Hotspot)"
         )
         AlertDialog.Builder(this)
             .setTitle("Pilih Setup Awal (Cukup 1x)")
@@ -576,7 +674,7 @@ class MainActivity : AppCompatActivity() {
                 if (which == 0) {
                     AlertDialog.Builder(this)
                         .setTitle("Setup 1x Tanpa Kode (Via PC)")
-                        .setMessage("1. Hubungkan S25 Ultra ke PC lewat kabel USB.\n2. Jalankan perintah berikut di terminal/CMD PC:\n\nadb tcpip 5555\n\n3. Cabut kabel USB. Setelah itu, tombol '1-Klik Hubungkan' langsung aktif tanpa kode.")
+                        .setMessage("1. Hubungkan S25 Ultra ke PC lewat kabel USB.\n2. Jalankan perintah berikut di terminal/CMD PC:\n\nadb tcpip 5555\n\n3. Cabut kabel USB. Jalur lokal terkunci untuk 5G/4G hingga HP di-restart.")
                         .setPositiveButton("Tes 1-Klik Sekarang") { _, _ -> oneClickConnectEngine() }
                         .setNegativeButton("Tutup", null)
                         .show()
@@ -656,6 +754,9 @@ class MainActivity : AppCompatActivity() {
         updateHeroGameCard()
         setBlockMode(ProfileStore.isBlockAll(this))
         switchExtreme.isChecked = ProfileStore.isExtremeMode(this)
+        setRenderScaleChoice(ProfileStore.getRenderScale(this))
+        switchWifiScanDns.isChecked = ProfileStore.isDisableWifiScan(this)
+        switchSyncSweeper.isChecked = ProfileStore.isSyncFreeze(this)
         switchBrightness.isChecked = ProfileStore.isBrightnessLock(this)
         val savedBright = ProfileStore.getBrightnessLevel(this)
         brightnessSeek.progress = (savedBright - 30).coerceIn(0, 70)
@@ -812,7 +913,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(40, 28, 40, 16)
         }
         val info = TextView(this).apply {
-            text = "Hanya dilakukan 1x. Buka Opsi Pengembang → Debugging Nirkabel → Pasangkan perangkat dengan kode penyandingan, lalu isi:"
+            text = "Hanya 1x. Buka Opsi Pengembang → Debugging Nirkabel → Pasangkan perangkat dengan kode penyandingan, lalu isi:"
             textSize = 12.5f
             setPadding(0, 0, 0, 20)
         }
@@ -865,12 +966,12 @@ class MainActivity : AppCompatActivity() {
         if (LocalAdbEngine.isEngineConnected) {
             adbMetricValue.text = "ACTIVE"
             adbMetricValue.setTextColor(Color.parseColor("#34D399"))
-            adbSubtitleText.text = "Terhubung otomatis! Extreme Unthrottled 120Hz siap tanpa kode."
+            adbSubtitleText.text = "Engine terhubung! Siap menjalankan Extreme Mode di Wi-Fi maupun 5G/4G."
             adbSubtitleText.setTextColor(Color.parseColor("#34D399"))
         } else {
             adbMetricValue.text = "READY"
             adbMetricValue.setTextColor(Color.parseColor("#FBBF24"))
-            adbSubtitleText.text = "Ketuk '1-Klik Hubungkan' (pastikan Debugging Nirkabel menyala)."
+            adbSubtitleText.text = "Ketuk '1-Klik Hubungkan' sebelum mematikan Wi-Fi (jika HP baru di-restart)."
             adbSubtitleText.setTextColor(Color.parseColor("#94A3B8"))
         }
     }
@@ -934,11 +1035,9 @@ class MainActivity : AppCompatActivity() {
     private fun executeBoostAndVpn() {
         val game = selectedGame ?: return
 
-        if (ProfileStore.isCleanRam(this)) {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            pendingBlockedPackages.forEach { pkg ->
-                try { am.killBackgroundProcesses(pkg) } catch (_: Exception) {}
-            }
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        pendingBlockedPackages.forEach { pkg ->
+            try { am.killBackgroundProcesses(pkg) } catch (_: Exception) {}
         }
 
         if (switchDnd.isChecked) {
@@ -954,12 +1053,17 @@ class MainActivity : AppCompatActivity() {
                 gamePackage = game.packageName,
                 blockedPackages = pendingBlockedPackages,
                 useExtremeAdb = switchExtreme.isChecked,
+                renderScalePercent = ProfileStore.getRenderScale(applicationContext),
+                disableWifiScan = ProfileStore.isDisableWifiScan(applicationContext),
+                useGamingDns = ProfileStore.isGamingDns(applicationContext),
+                freezeSync = ProfileStore.isSyncFreeze(applicationContext),
                 lockBrightness = switchBrightness.isChecked,
                 brightnessPercent = ProfileStore.getBrightnessLevel(applicationContext)
             )
 
             runOnUiThread {
                 updateAdbStatusUi()
+                updateFocusUi(true)
                 val serviceIntent = Intent(this, GameFirewallVpnService::class.java).apply {
                     action = GameFirewallVpnService.ACTION_START
                     putStringArrayListExtra(GameFirewallVpnService.EXTRA_BLOCKED_PACKAGES, pendingBlockedPackages)
@@ -982,23 +1086,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun stopFocusMode() {
+    private fun stopAndRestoreEverything() {
+        Toast.makeText(this, "Memulihkan CPU/GPU, suhu OS, skala 100%, & internet...", Toast.LENGTH_SHORT).show()
         startService(Intent(this, GameFirewallVpnService::class.java).apply {
             action = GameFirewallVpnService.ACTION_STOP
         })
-        updateFocusUi(false)
-        Toast.makeText(this, "Internet, layar adaptif, dan manajemen suhu telah dipulihkan.", Toast.LENGTH_SHORT).show()
+        thread {
+            val adbRestored = SystemTuner.restoreSystemDefaults(applicationContext)
+            runOnUiThread {
+                updateFocusUi(false)
+                val msg = if (adbRestored) {
+                    "Semua tweak berhasil dimatikan & sistem pulih 100%! Tidak perlu restart HP."
+                } else {
+                    "Internet & layar dipulihkan (ADB sedang terputus)."
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun updateFocusUi(running: Boolean) {
         if (running) {
-            statusPill.text = "● EXTREME ACTIVE"
+            statusPill.text = "● EXTREME + 5G ACTIVE"
             statusPill.setTextColor(Color.parseColor("#34D399"))
-            btnRestoreAction.visibility = View.VISIBLE
+            btnRestoreAction.setTextColor(Color.WHITE)
+            btnRestoreAction.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#DC2626"))
+                cornerRadius = 26f
+            }
         } else {
             statusPill.text = "● STANDBY"
             statusPill.setTextColor(Color.parseColor("#94A3B8"))
-            btnRestoreAction.visibility = View.GONE
+            btnRestoreAction.setTextColor(Color.parseColor("#FCA5A5"))
+            btnRestoreAction.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2A1215"))
+                cornerRadius = 26f
+                setStroke(2, Color.parseColor("#DC2626"))
+            }
         }
     }
 }
