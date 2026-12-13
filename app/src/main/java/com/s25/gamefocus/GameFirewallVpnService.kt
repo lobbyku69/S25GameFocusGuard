@@ -1,11 +1,15 @@
 package com.s25.gamefocus
 
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -33,6 +37,8 @@ class GameFirewallVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var drainThread: Thread? = null
+    private var sweeperThread: Thread? = null
+    private var cellularCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -50,15 +56,42 @@ class GameFirewallVpnService : VpnService() {
         }
 
         startForegroundNotification(gameName, blockedPackages.size, extremeActive)
+        keepCellularRadioAwake()
         startBlackholeVpn(blockedPackages)
+        startAutoSweeperWatchdog(blockedPackages)
         return START_STICKY
+    }
+
+    private fun keepCellularRadioAwake() {
+        releaseCellularRadio()
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {}
+            cm.requestNetwork(req, cb)
+            cellularCallback = cb
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseCellularRadio() {
+        try {
+            cellularCallback?.let { cb ->
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+            }
+        } catch (_: Throwable) {
+        }
+        cellularCallback = null
     }
 
     private fun startBlackholeVpn(blockedPackages: List<String>) {
         stopVpnInterfaceOnly()
 
         val builder = Builder()
-            .setSession("S25 Game Focus Guard")
+            .setSession("S25 Focus Guard Pro")
             .addAddress("10.25.0.2", 32)
             .addAddress("fd00:25::2", 128)
             .addRoute("0.0.0.0", 0)
@@ -98,11 +131,38 @@ class GameFirewallVpnService : VpnService() {
         }
     }
 
+    private fun startAutoSweeperWatchdog(blockedPackages: List<String>) {
+        sweeperThread?.interrupt()
+        if (!ProfileStore.isAutoSweeper(applicationContext)) return
+
+        sweeperThread = Thread {
+            try {
+                while (!Thread.currentThread().isInterrupted && isRunning) {
+                    Thread.sleep(60_000L)
+                    if (!isRunning) break
+                    val am = getSystemService(ActivityManager::class.java)
+                    blockedPackages.forEach { pkg ->
+                        try { am?.killBackgroundProcesses(pkg) } catch (_: Exception) {}
+                    }
+                    if (ProfileStore.isExtremeMode(applicationContext)) {
+                        SystemTuner.sweepBlockedApps(applicationContext, blockedPackages)
+                    }
+                }
+            } catch (_: InterruptedException) {
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            name = "S25AutoSweeperThread"
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun startForegroundNotification(gameName: String, blockedCount: Int, extremeActive: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "S25 Game Focus Guard",
+                "S25 Focus Guard Pro",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
@@ -120,11 +180,12 @@ class GameFirewallVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE
         )
 
-        val modeLabel = if (extremeActive) " | EXTREME 120Hz" else ""
+        val scale = ProfileStore.getRenderScale(this)
+        val modeLabel = if (extremeActive) " | EXTREME $scale%" else ""
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setContentTitle("Fokus Aktif: $gameName$modeLabel")
-            .setContentText("$blockedCount aplikasi diputus dari internet")
+            .setContentText("$blockedCount app diputus • Ketuk tombol untuk matikan tanpa restart")
             .setContentIntent(openAppIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "MATIKAN & PULIHKAN", stopIntent)
             .setOngoing(true)
@@ -137,6 +198,8 @@ class GameFirewallVpnService : VpnService() {
         isRunning = false
         drainThread?.interrupt()
         drainThread = null
+        sweeperThread?.interrupt()
+        sweeperThread = null
         try {
             vpnInterface?.close()
         } catch (_: Exception) {
@@ -146,7 +209,7 @@ class GameFirewallVpnService : VpnService() {
 
     private fun stopFirewallAndRestore() {
         stopVpnInterfaceOnly()
-        notifyState(false)
+        releaseCellularRadio()
 
         val nm = getSystemService(NotificationManager::class.java)
         if (nm != null && nm.isNotificationPolicyAccessGranted &&
@@ -157,6 +220,7 @@ class GameFirewallVpnService : VpnService() {
 
         thread {
             SystemTuner.restoreSystemDefaults(applicationContext)
+            notifyState(false)
         }
 
         stopForeground(Service.STOP_FOREGROUND_REMOVE)
@@ -177,6 +241,7 @@ class GameFirewallVpnService : VpnService() {
 
     override fun onDestroy() {
         stopVpnInterfaceOnly()
+        releaseCellularRadio()
         notifyState(false)
         super.onDestroy()
     }
