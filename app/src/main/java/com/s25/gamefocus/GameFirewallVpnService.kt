@@ -65,8 +65,6 @@ class GameFirewallVpnService : VpnService() {
             .addRoute("::", 0)
             .setBlocking(true)
 
-        // Hanya aplikasi terblokir yang diarahkan ke VPN lokal kosong.
-        // Game utama & sistem Samsung berjalan langsung lewat Wi-Fi/5G (0 ms ping).
         for (pkg in blockedPackages) {
             if (pkg == packageName) continue
             try {
@@ -163,6 +161,13 @@ class GameFirewallVpnService : VpnService() {
 
         stopForeground(Service.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun notifyState(running: Boolean) {
+        sendBroadcast(Intent(ACTION_STATE_CHANGED).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_IS_RUNNING, running)
+        })
     }
 
     override fun onRevoke() {
