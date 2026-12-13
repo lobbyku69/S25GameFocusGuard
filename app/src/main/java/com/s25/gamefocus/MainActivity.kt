@@ -48,8 +48,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pingMetricValue: TextView
     private lateinit var adbMetricValue: TextView
     private lateinit var adbSubtitleText: TextView
-    private lateinit var btnPairAdb: Button
-    private lateinit var btnConnectAdb: Button
+    private lateinit var btnOneClickAdb: Button
+    private lateinit var btnFirstSetupAdb: Button
 
     private lateinit var heroGameIcon: ImageView
     private lateinit var heroGameTitle: TextView
@@ -164,7 +164,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#070B14"))
         }
 
-        // Bottom Sticky Action Bar
         val bottomBar = LinearLayout(this).apply {
             id = View.generateViewId()
             orientation = LinearLayout.VERTICAL
@@ -215,7 +214,6 @@ class MainActivity : AppCompatActivity() {
         bottomBar.addView(btnRestoreAction)
         rootLayout.addView(bottomBar, bottomParams)
 
-        // Scrollable Content
         val scrollView = ScrollView(this).apply {
             isFillViewport = true
         }
@@ -243,7 +241,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val badgeText = TextView(this).apply {
-            text = "GALAXY S25 ULTRA • STANDALONE v4.0"
+            text = "GALAXY S25 ULTRA • ONE-CLICK ENGINE"
             textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#22D3EE"))
@@ -289,38 +287,38 @@ class MainActivity : AppCompatActivity() {
 
         metricsRow.addView(createMetricBox("FREE RAM", ramMetricValue, "#38BDF8", 0, 8) { refreshTelemetry() })
         metricsRow.addView(createMetricBox("LIVE PING", pingMetricValue, "#34D399", 8, 8) { refreshTelemetry() })
-        metricsRow.addView(createMetricBox("ADB ENGINE", adbMetricValue, "#FBBF24", 8, 0) { checkAdbSilently() })
+        metricsRow.addView(createMetricBox("ADB ENGINE", adbMetricValue, "#FBBF24", 8, 0) { oneClickConnectEngine() })
         content.addView(metricsRow)
 
-        // --- BUILT-IN WIRELESS ADB CARD (TANPA SHIZUKU) ---
+        // --- 1-CLICK ENGINE CARD ---
         val adbCard = createCard("#0F172A", "#1E293B", 22)
         val adbHeader = TextView(this).apply {
-            text = "ENGINE SISTEM INTERNAL (TANPA SHIZUKU)"
+            text = "ENGINE SISTEM INTERNAL (1-KLIK TANPA KODE)"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
         }
         adbSubtitleText = TextView(this).apply {
-            text = "Memeriksa koneksi Debugging Nirkabel internal..."
+            text = "Memeriksa koneksi engine otomatis..."
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, 6, 0, 16)
         }
         val adbBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnPairAdb = Button(this).apply {
-            text = "Pasangkan (Kode 6 Digit)"
-            textSize = 11.5f
+        btnOneClickAdb = Button(this).apply {
+            text = "⚡ 1-Klik Hubungkan"
+            textSize = 12f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#06101D"))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#38BDF8"))
+                setColor(Color.parseColor("#34D399"))
                 cornerRadius = 18f
             }
-            setPadding(24, 8, 24, 8)
-            setOnClickListener { showWirelessPairingDialog() }
+            setPadding(26, 8, 26, 8)
+            setOnClickListener { oneClickConnectEngine() }
         }
-        btnConnectAdb = Button(this).apply {
-            text = "Hubungkan Ulang"
+        btnFirstSetupAdb = Button(this).apply {
+            text = "Setup Awal (1x)"
             textSize = 11.5f
             setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
@@ -333,13 +331,10 @@ class MainActivity : AppCompatActivity() {
             ).apply { leftMargin = 14 }
             layoutParams = lp
             setPadding(24, 8, 24, 8)
-            setOnClickListener {
-                Toast.makeText(this@MainActivity, "Menghubungkan ke ADB internal...", Toast.LENGTH_SHORT).show()
-                checkAdbSilently()
-            }
+            setOnClickListener { showFirstTimeSetupDialog() }
         }
-        adbBtnRow.addView(btnPairAdb)
-        adbBtnRow.addView(btnConnectAdb)
+        adbBtnRow.addView(btnOneClickAdb)
+        adbBtnRow.addView(btnFirstSetupAdb)
         adbCard.addView(adbHeader)
         adbCard.addView(adbSubtitleText)
         adbCard.addView(adbBtnRow)
@@ -501,7 +496,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 8, 0, 8)
         }
         brightnessSeek = SeekBar(this).apply {
-            max = 70 // 30%..100%
+            max = 70
             progress = 55
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -537,6 +532,59 @@ class MainActivity : AppCompatActivity() {
         content.addView(extraCard)
 
         setContentView(rootLayout)
+    }
+
+    private fun oneClickConnectEngine() {
+        Toast.makeText(this, "Menyambungkan engine tanpa kode...", Toast.LENGTH_SHORT).show()
+        thread {
+            val ok = LocalAdbEngine.testConnection(applicationContext)
+            runOnUiThread {
+                updateAdbStatusUi()
+                if (ok) {
+                    Toast.makeText(this, "Engine terhubung (1-Klik Berhasil)!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Nyalakan 'Debugging nirkabel' di Opsi Pengembang, lalu kembali ke aplikasi ini.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    openDeveloperOptions()
+                }
+            }
+        }
+    }
+
+    private fun openDeveloperOptions() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun showFirstTimeSetupDialog() {
+        val options = arrayOf(
+            "1. Tanpa Kode Sama Sekali (1x via Kabel PC: adb tcpip 5555)",
+            "2. Tanpa PC (Pairing Nirkabel 1x Saja)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Pilih Setup Awal (Cukup 1x)")
+            .setItems(options) { _, which ->
+                if (which == 0) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Setup 1x Tanpa Kode (Via PC)")
+                        .setMessage("1. Hubungkan S25 Ultra ke PC lewat kabel USB.\n2. Jalankan perintah berikut di terminal/CMD PC:\n\nadb tcpip 5555\n\n3. Cabut kabel USB. Setelah itu, tombol '1-Klik Hubungkan' langsung aktif tanpa kode.")
+                        .setPositiveButton("Tes 1-Klik Sekarang") { _, _ -> oneClickConnectEngine() }
+                        .setNegativeButton("Tutup", null)
+                        .show()
+                } else {
+                    showWirelessPairingDialog()
+                }
+            }
+            .show()
     }
 
     private fun createMetricBox(
@@ -764,12 +812,12 @@ class MainActivity : AppCompatActivity() {
             setPadding(40, 28, 40, 16)
         }
         val info = TextView(this).apply {
-            text = "Buka Pengaturan → Opsi Pengembang → Debugging Nirkabel → Pasangkan perangkat dengan kode penyandingan, lalu masukkan port & 6 digit kode di bawah:"
+            text = "Hanya dilakukan 1x. Buka Opsi Pengembang → Debugging Nirkabel → Pasangkan perangkat dengan kode penyandingan, lalu isi:"
             textSize = 12.5f
             setPadding(0, 0, 0, 20)
         }
         val portInput = EditText(this).apply {
-            hint = "Port Pairing (contoh: 37415)"
+            hint = "Port Pairing (5 angka terakhir)"
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             if (LocalAdbEngine.discoveredPairingPort > 0) {
                 setText(LocalAdbEngine.discoveredPairingPort.toString())
@@ -784,16 +832,16 @@ class MainActivity : AppCompatActivity() {
         box.addView(codeInput)
 
         AlertDialog.Builder(this)
-            .setTitle("Pasangkan Engine ADB Internal")
+            .setTitle("Pairing Awal (1x Saja)")
             .setView(box)
-            .setPositiveButton("Pasangkan Sekarang") { _, _ ->
+            .setPositiveButton("Pasangkan") { _, _ ->
                 val port = portInput.text.toString().trim().toIntOrNull() ?: -1
                 val code = codeInput.text.toString().trim()
                 if (port <= 0 || code.length != 6) {
                     Toast.makeText(this, "Masukkan port dan 6 digit kode yang valid.", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
-                Toast.makeText(this, "Menyandingkan perangkat...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Menyandingkan...", Toast.LENGTH_SHORT).show()
                 thread {
                     val res = LocalAdbEngine.pairWithCode(applicationContext, port, code)
                     runOnUiThread {
@@ -817,15 +865,12 @@ class MainActivity : AppCompatActivity() {
         if (LocalAdbEngine.isEngineConnected) {
             adbMetricValue.text = "ACTIVE"
             adbMetricValue.setTextColor(Color.parseColor("#34D399"))
-            adbSubtitleText.text = "Engine ADB internal terhubung! Extreme Unthrottled & 120Hz siap."
+            adbSubtitleText.text = "Terhubung otomatis! Extreme Unthrottled 120Hz siap tanpa kode."
             adbSubtitleText.setTextColor(Color.parseColor("#34D399"))
         } else {
-            adbMetricValue.text = "PAIR"
+            adbMetricValue.text = "READY"
             adbMetricValue.setTextColor(Color.parseColor("#FBBF24"))
-            val portHint = if (LocalAdbEngine.discoveredPairingPort > 0) {
-                " (Port pairing ${LocalAdbEngine.discoveredPairingPort} terdeteksi)"
-            } else ""
-            adbSubtitleText.text = "Pasangkan 1x via Debugging Nirkabel untuk mengaktifkan Extreme Mode$portHint."
+            adbSubtitleText.text = "Ketuk '1-Klik Hubungkan' (pastikan Debugging Nirkabel menyala)."
             adbSubtitleText.setTextColor(Color.parseColor("#94A3B8"))
         }
     }
