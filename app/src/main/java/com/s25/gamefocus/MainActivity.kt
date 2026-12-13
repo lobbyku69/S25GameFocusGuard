@@ -138,6 +138,11 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun getStatusBarHeightPx(): Int {
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else 84
+    }
+
     private fun loadInstalledApps(): List<AppItem> {
         val pm = packageManager
         val packages = pm.getInstalledApplications(PackageManager.GET_META_DATA)
@@ -169,11 +174,10 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#070B14"))
         }
 
-        // --- BOTTOM STICKY BAR (TOMBOL AKTIFKAN & TOMBOL MATIKAN SELALU TERSEDIA) ---
         val bottomBar = LinearLayout(this).apply {
             id = View.generateViewId()
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 20, 40, 30)
+            setPadding(40, 20, 40, 34)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#0D1322"))
                 setStroke(2, Color.parseColor("#1E293B"))
@@ -230,9 +234,10 @@ class MainActivity : AppCompatActivity() {
             addRule(RelativeLayout.ABOVE, bottomBar.id)
         }
 
+        val topInset = getStatusBarHeightPx() + 24
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 44, 40, 40)
+            setPadding(40, topInset, 40, 40)
         }
         scrollView.addView(content)
         rootLayout.addView(scrollView, scrollParams)
@@ -247,7 +252,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val badgeText = TextView(this).apply {
-            text = "GALAXY S25 ULTRA • 5G / DATA EDITION v5.0"
+            text = "GALAXY S25 ULTRA • 5G / DATA EDITION v5.1"
             textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#22D3EE"))
@@ -513,7 +518,10 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
-            setOnCheckedChangeListener { _, checked -> ProfileStore.setDisableWifiScan(this@MainActivity, checked); ProfileStore.setGamingDns(this@MainActivity, checked) }
+            setOnCheckedChangeListener { _, checked ->
+                ProfileStore.setDisableWifiScan(this@MainActivity, checked)
+                ProfileStore.setGamingDns(this@MainActivity, checked)
+            }
         }
         val wifiScanDesc = TextView(this).apply {
             text = "Mencegah sistem memindai Wi-Fi tersembunyi saat Anda bermain memakai data seluler 5G/4G."
@@ -636,17 +644,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun oneClickConnectEngine() {
-        Toast.makeText(this, "Menyambungkan engine...", Toast.LENGTH_SHORT).show()
+        btnOneClickAdb.isEnabled = false
+        btnOneClickAdb.text = "⏳ Menghubungkan..."
         thread {
             val ok = LocalAdbEngine.testConnection(applicationContext)
             runOnUiThread {
+                btnOneClickAdb.isEnabled = true
+                btnOneClickAdb.text = "⚡ 1-Klik Hubungkan"
                 updateAdbStatusUi()
                 if (ok) {
                     Toast.makeText(this, "Engine terhubung! Siap dipakai di Wi-Fi maupun 5G/4G.", Toast.LENGTH_SHORT).show()
+                } else if (LocalAdbEngine.discoveredConnectPort > 0) {
+                    Toast.makeText(
+                        this,
+                        LocalAdbEngine.lastConnectHint,
+                        Toast.LENGTH_LONG
+                    ).show()
                 } else {
                     Toast.makeText(
                         this,
-                        "Nyalakan 'Debugging nirkabel' sebentar di Opsi Pengembang untuk mengunci jalur 5G.",
+                        "Sambungkan Wi-Fi sebentar dan pastikan 'Proses debug nirkabel' menyala.",
                         Toast.LENGTH_LONG
                     ).show()
                     openDeveloperOptions()
