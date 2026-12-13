@@ -11,8 +11,8 @@ android {
         applicationId = "com.s25.gamefocus"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "3.1"
+        versionCode = 4
+        versionName = "4.0"
     }
 
     buildTypes {
@@ -27,12 +27,22 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    packaging {
+        resources {
+            excludes += listOf(
+                "META-INF/versions/**",
+                "META-INF/*.SF",
+                "META-INF/*.DSA",
+                "META-INF/*.RSA"
+            )
+        }
+    }
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("org.conscrypt:conscrypt-android:2.5.2")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
 }
