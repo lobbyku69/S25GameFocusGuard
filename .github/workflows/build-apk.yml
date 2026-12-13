@@ -1,4 +1,4 @@
-name: Build S25 Focus Guard Pro v4.0 APK
+name: Build S25 Focus Guard Pro v5.0 APK
 
 on:
   push:
@@ -37,7 +37,7 @@ jobs:
             cp "$FOUND_IC" "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"
           fi
 
-          for ktfile in ProfileStore.kt LocalAdbEngine.kt SystemTuner.kt GameFirewallVpnService.kt MainActivity.kt; do
+          for ktfile in ProfileStore.kt LocalAdbEngine.kt SystemTuner.kt GameFirewallVpnService.kt FocusQuickTileService.kt MainActivity.kt; do
             FOUND_KT=$(find . -name "$ktfile" | head -n 1)
             if [ -n "$FOUND_KT" ] && [ "$FOUND_KT" != "./app/src/main/java/com/s25/gamefocus/$ktfile" ]; then
               cp "$FOUND_KT" "app/src/main/java/com/s25/gamefocus/$ktfile"
@@ -61,5 +61,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: S25-Focus-Guard-Pro-v4.0
+          name: S25-Focus-Guard-Pro-v5.0
           path: app/build/outputs/apk/debug/app-debug.apk
