@@ -26,6 +26,7 @@ import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.*
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -63,6 +64,13 @@ object LocalAdbEngine {
     var lastConnectHint: String = ""
         private set
 
+    private val discoveredHosts = CopyOnWriteArraySet<String>().apply {
+        add("127.0.0.1")
+    }
+
+    @Volatile
+    private var lastWorkingHost: String = "127.0.0.1"
+
     private var nsdManager: NsdManager? = null
     private var connectDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var pairingDiscoveryListener: NsdManager.DiscoveryListener? = null
@@ -91,8 +99,9 @@ object LocalAdbEngine {
         val mgr = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         nsdManager = mgr
 
-        connectDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-connect._tcp", isPairing = false) { port ->
+        connectDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-connect._tcp", isPairing = false) { port, hosts ->
             discoveredConnectPort = port
+            hosts.forEach { if (it.isNotBlank()) discoveredHosts.add(it) }
             portWaitLatch?.countDown()
             thread {
                 try {
@@ -102,8 +111,9 @@ object LocalAdbEngine {
                 }
             }
         }
-        pairingDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-pairing._tcp", isPairing = true) { port ->
+        pairingDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-pairing._tcp", isPairing = true) { port, hosts ->
             discoveredPairingPort = port
+            hosts.forEach { if (it.isNotBlank()) discoveredHosts.add(it) }
             try {
                 uiUpdateListener?.invoke()
             } catch (_: Throwable) {
@@ -157,12 +167,35 @@ object LocalAdbEngine {
         pairingDiscoveryListener = null
     }
 
+    private fun extractHosts(serviceInfo: NsdServiceInfo): List<String> {
+        val list = mutableListOf("127.0.0.1")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                serviceInfo.hostAddresses.forEach { addr ->
+                    val raw = addr.hostAddress?.substringBefore('%') ?: ""
+                    if (raw.isNotBlank() && !raw.startsWith("fe80")) {
+                        list.add(raw)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            try {
+                val raw = serviceInfo.host?.hostAddress?.substringBefore('%') ?: ""
+                if (raw.isNotBlank()) list.add(raw)
+            } catch (_: Throwable) {
+            }
+        }
+        return list
+    }
+
     @Suppress("DEPRECATION")
     private fun createDiscoveryListener(
         mgr: NsdManager,
         serviceType: String,
         isPairing: Boolean,
-        onPortFound: (Int) -> Unit
+        onPortFound: (Int, List<String>) -> Unit
     ): NsdManager.DiscoveryListener {
         return object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
@@ -177,7 +210,9 @@ object LocalAdbEngine {
                         val cb = object : NsdManager.ServiceInfoCallback {
                             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
                             override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
-                                if (serviceInfo.port > 0) onPortFound(serviceInfo.port)
+                                if (serviceInfo.port > 0) {
+                                    onPortFound(serviceInfo.port, extractHosts(serviceInfo))
+                                }
                             }
                             override fun onServiceLost() {
                                 if (isPairing) discoveredPairingPort = -1 else discoveredConnectPort = -1
@@ -193,7 +228,7 @@ object LocalAdbEngine {
                         mgr.resolveService(service, object : NsdManager.ResolveListener {
                             override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) {}
                             override fun onServiceResolved(si: NsdServiceInfo) {
-                                if (si.port > 0) onPortFound(si.port)
+                                if (si.port > 0) onPortFound(si.port, extractHosts(si))
                             }
                         })
                     } catch (_: Throwable) {
@@ -217,7 +252,7 @@ object LocalAdbEngine {
         portWaitLatch = latch
         ensureDiscoveryStarted(context)
         try {
-            latch.await(2000, TimeUnit.MILLISECONDS)
+            latch.await(2200, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         } finally {
             portWaitLatch = null
@@ -304,7 +339,7 @@ object LocalAdbEngine {
             }
         } else {
             lastConnectHint = if (discoveredConnectPort > 0) {
-                "Port $discoveredConnectPort terdeteksi, setujui dialog izin debugging atau ulangi pairing 1x."
+                "Port $discoveredConnectPort terdeteksi, aktifkan Proses debug USB atau ulangi Setup Awal 1x."
             } else {
                 "Port Debugging Nirkabel belum terdeteksi."
             }
@@ -326,56 +361,88 @@ object LocalAdbEngine {
     private fun switchDaemonToTcp5555(context: Context) {
         val port = discoveredConnectPort
         if (port <= 0) return
-        try {
-            val factory = buildTlsSocketFactory(context)
-            Socket().use { raw ->
-                raw.connect(InetSocketAddress("127.0.0.1", port), 1500)
-                val tls = factory.createSocket(raw, "127.0.0.1", port, true) as SSLSocket
-                tls.soTimeout = 3000
-                tls.startHandshake()
-                tls.use { sock ->
-                    val input = DataInputStream(sock.getInputStream())
-                    val output = DataOutputStream(sock.getOutputStream())
-                    val banner = "host::features=shell_v2,cmd\u0000".toByteArray(Charsets.UTF_8)
-                    writePacket(output, CMD_CNXN, 0x01000001, 1048576, banner)
-                    if (readPacket(input).cmd == CMD_CNXN) {
-                        writePacket(output, CMD_OPEN, 1, 0, "tcpip:5555\u0000".toByteArray(Charsets.UTF_8))
-                        readPacket(input)
+        val hosts = linkedSetOf(lastWorkingHost, "127.0.0.1").apply { addAll(discoveredHosts) }
+        for (host in hosts) {
+            try {
+                val factory = buildTlsSocketFactory(context)
+                Socket().use { raw ->
+                    raw.connect(InetSocketAddress(host, port), 1500)
+                    val tls = factory.createSocket(raw, host, port, true) as SSLSocket
+                    tls.soTimeout = 3000
+                    tls.startHandshake()
+                    tls.use { sock ->
+                        val input = DataInputStream(sock.getInputStream())
+                        val output = DataOutputStream(sock.getOutputStream())
+                        val banner = "host::features=shell_v2,cmd\u0000".toByteArray(Charsets.UTF_8)
+                        writePacket(output, CMD_CNXN, 0x01000001, 1048576, banner)
+                        var resp = readPacket(input)
+                        var sentSig = false
+                        while (resp.cmd == CMD_AUTH) {
+                            if (resp.arg0 == ADB_AUTH_TOKEN && !sentSig) {
+                                val (kp, _) = getOrCreateIdentity(context)
+                                val sig = Signature.getInstance("SHA1withRSA").apply {
+                                    initSign(kp.private)
+                                    update(resp.data)
+                                }.sign()
+                                writePacket(output, CMD_AUTH, ADB_AUTH_SIGNATURE, 0, sig)
+                                sentSig = true
+                            } else if (resp.arg0 == ADB_AUTH_TOKEN) {
+                                val pubPayload = buildAndroidRsaKeyString(context).toByteArray(Charsets.UTF_8)
+                                writePacket(output, CMD_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, pubPayload)
+                            }
+                            resp = readPacket(input)
+                        }
+                        if (resp.cmd == CMD_CNXN) {
+                            writePacket(output, CMD_OPEN, 1, 0, "tcpip:5555\u0000".toByteArray(Charsets.UTF_8))
+                            readPacket(input)
+                            return
+                        }
                     }
                 }
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
         }
     }
 
     fun runShellCommand(context: Context, command: String): String {
-        val candidatePorts = linkedSetOf<Int>()
-        if (discoveredConnectPort > 0) candidatePorts.add(discoveredConnectPort)
-        candidatePorts.add(5555)
+        val hosts = linkedSetOf("127.0.0.1", lastWorkingHost).apply { addAll(discoveredHosts) }
 
-        for (port in candidatePorts) {
+        // 1. Prioritaskan jalur lokal TCP 5555 (tetap jalan saat Wi-Fi dimatikan & pakai 5G)
+        for (host in hosts) {
             try {
-                val result = if (port == 5555) {
-                    Socket().use { raw ->
-                        raw.connect(InetSocketAddress("127.0.0.1", 5555), 1000)
-                        raw.soTimeout = 2500
-                        executeAdbStream(context, raw, command)
-                    }
-                } else {
-                    val factory = buildTlsSocketFactory(context)
-                    Socket().use { raw ->
-                        raw.connect(InetSocketAddress("127.0.0.1", port), 1500)
-                        val tls = factory.createSocket(raw, "127.0.0.1", port, true) as SSLSocket
-                        tls.soTimeout = 3500
-                        tls.startHandshake()
-                        tls.use { executeAdbStream(context, it, command) }
-                    }
+                val result = Socket().use { raw ->
+                    raw.connect(InetSocketAddress(host, 5555), 900)
+                    raw.soTimeout = 2500
+                    executeAdbStream(context, raw, command)
                 }
+                lastWorkingHost = host
                 isEngineConnected = true
                 return result
             } catch (_: Throwable) {
             }
         }
+
+        // 2. Jalur TLS Debugging Nirkabel pada port aktif (127.0.0.1 maupun IP Wi-Fi)
+        val port = discoveredConnectPort
+        if (port > 0) {
+            for (host in hosts) {
+                try {
+                    val factory = buildTlsSocketFactory(context)
+                    val result = Socket().use { raw ->
+                        raw.connect(InetSocketAddress(host, port), 1500)
+                        val tls = factory.createSocket(raw, host, port, true) as SSLSocket
+                        tls.soTimeout = 3500
+                        tls.startHandshake()
+                        tls.use { executeAdbStream(context, it, command) }
+                    }
+                    lastWorkingHost = host
+                    isEngineConnected = true
+                    return result
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
         isEngineConnected = false
         return ""
     }
@@ -467,75 +534,81 @@ object LocalAdbEngine {
     }
 
     fun pairWithCode(context: Context, port: Int, pairingCode: String): Pair<Boolean, String> {
-        return try {
-            val factory = buildTlsSocketFactory(context)
-            Socket().use { raw ->
-                raw.connect(InetSocketAddress("127.0.0.1", port), 3000)
-                val tls = factory.createSocket(raw, "127.0.0.1", port, true) as SSLSocket
-                tls.soTimeout = 5000
-                tls.startHandshake()
+        val hosts = linkedSetOf("127.0.0.1").apply { addAll(discoveredHosts) }
+        var lastErr = "Pastikan Debugging Nirkabel aktif"
+        for (host in hosts) {
+            try {
+                val factory = buildTlsSocketFactory(context)
+                Socket().use { raw ->
+                    raw.connect(InetSocketAddress(host, port), 2500)
+                    val tls = factory.createSocket(raw, host, port, true) as SSLSocket
+                    tls.soTimeout = 5000
+                    tls.startHandshake()
 
-                val exported = Conscrypt.exportKeyingMaterial(tls, "adb-label\u0000", null, 64)
-                    ?: return Pair(false, "Gagal mengekspor kunci sesi TLS.")
+                    val exported = Conscrypt.exportKeyingMaterial(tls, "adb-label\u0000", null, 64)
+                        ?: return Pair(false, "Gagal mengekspor kunci sesi TLS.")
 
-                val secretMaterial = pairingCode.toByteArray(Charsets.UTF_8) + exported
-                val pwHash = MessageDigest.getInstance("SHA-512").digest(secretMaterial)
-                val wScalar = Ed25519Math.scalarFromLittleEndian(pwHash)
-                val wBytes = Ed25519Math.scalarToLittleEndian32(wScalar)
+                    val secretMaterial = pairingCode.toByteArray(Charsets.UTF_8) + exported
+                    val pwHash = MessageDigest.getInstance("SHA-512").digest(secretMaterial)
+                    val wScalar = Ed25519Math.scalarFromLittleEndian(pwHash)
+                    val wBytes = Ed25519Math.scalarToLittleEndian32(wScalar)
 
-                val xBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
-                val xScalar = Ed25519Math.scalarFromLittleEndian(xBytes)
+                    val xBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                    val xScalar = Ed25519Math.scalarFromLittleEndian(xBytes)
 
-                val pointT = Ed25519Math.pointAdd(
-                    Ed25519Math.scalarMult(xScalar, Ed25519Math.basePoint()),
-                    Ed25519Math.scalarMult(wScalar, Ed25519Math.pointM())
-                )
-                val msgT = Ed25519Math.encodePoint(pointT)
+                    val pointT = Ed25519Math.pointAdd(
+                        Ed25519Math.scalarMult(xScalar, Ed25519Math.basePoint()),
+                        Ed25519Math.scalarMult(wScalar, Ed25519Math.pointM())
+                    )
+                    val msgT = Ed25519Math.encodePoint(pointT)
 
-                val inp = DataInputStream(tls.inputStream)
-                val out = DataOutputStream(tls.outputStream)
+                    val inp = DataInputStream(tls.inputStream)
+                    val out = DataOutputStream(tls.outputStream)
 
-                sendPairingPacket(out, 0, msgT)
-                val serverPkt = readPairingPacket(inp)
-                if (serverPkt.first != 0 || serverPkt.second.size != 32) {
-                    return Pair(false, "Kode pairing ditolak perangkat.")
+                    sendPairingPacket(out, 0, msgT)
+                    val serverPkt = readPairingPacket(inp)
+                    if (serverPkt.first != 0 || serverPkt.second.size != 32) {
+                        return Pair(false, "Kode pairing ditolak perangkat.")
+                    }
+
+                    val msgS = serverPkt.second
+                    val pointS = Ed25519Math.decodePoint(msgS)
+                    val wN = Ed25519Math.scalarMult(wScalar, Ed25519Math.pointN())
+                    val sMinusWN = Ed25519Math.pointAdd(pointS, Ed25519Math.pointNegate(wN))
+                    val pointK = Ed25519Math.scalarMult(xScalar, sMinusWN)
+                    val msgK = Ed25519Math.encodePoint(pointK)
+
+                    val transcript = ByteArrayOutputStream().apply {
+                        writeLengthPrefixed("adb pairing client".toByteArray(Charsets.UTF_8))
+                        writeLengthPrefixed("adb pairing server".toByteArray(Charsets.UTF_8))
+                        writeLengthPrefixed(msgT)
+                        writeLengthPrefixed(msgS)
+                        writeLengthPrefixed(msgK)
+                        writeLengthPrefixed(wBytes)
+                    }.toByteArray()
+
+                    val aesKey = MessageDigest.getInstance("SHA-512").digest(transcript).copyOf(16)
+                    val peerInfo = buildAndroidRsaPeerInfo(context)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, ByteArray(12)))
+                    val encryptedPeer = cipher.doFinal(peerInfo)
+
+                    sendPairingPacket(out, 1, encryptedPeer)
+                    val confirm = readPairingPacket(inp)
+                    if (confirm.first == 1) {
+                        lastWorkingHost = host
+                        try { Thread.sleep(700) } catch (_: Throwable) {}
+                        testConnection(context)
+                        return Pair(true, "Berhasil dipasangkan! Berikutnya cukup 1-klik tanpa kode.")
+                    } else {
+                        return Pair(false, "Verifikasi kunci publik gagal.")
+                    }
                 }
-
-                val msgS = serverPkt.second
-                val pointS = Ed25519Math.decodePoint(msgS)
-                val wN = Ed25519Math.scalarMult(wScalar, Ed25519Math.pointN())
-                val sMinusWN = Ed25519Math.pointAdd(pointS, Ed25519Math.pointNegate(wN))
-                val pointK = Ed25519Math.scalarMult(xScalar, sMinusWN)
-                val msgK = Ed25519Math.encodePoint(pointK)
-
-                val transcript = ByteArrayOutputStream().apply {
-                    writeLengthPrefixed("adb pairing client".toByteArray(Charsets.UTF_8))
-                    writeLengthPrefixed("adb pairing server".toByteArray(Charsets.UTF_8))
-                    writeLengthPrefixed(msgT)
-                    writeLengthPrefixed(msgS)
-                    writeLengthPrefixed(msgK)
-                    writeLengthPrefixed(wBytes)
-                }.toByteArray()
-
-                val aesKey = MessageDigest.getInstance("SHA-512").digest(transcript).copyOf(16)
-                val peerInfo = buildAndroidRsaPeerInfo(context)
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, ByteArray(12)))
-                val encryptedPeer = cipher.doFinal(peerInfo)
-
-                sendPairingPacket(out, 1, encryptedPeer)
-                val confirm = readPairingPacket(inp)
-                if (confirm.first == 1) {
-                    Thread.sleep(500)
-                    testConnection(context)
-                    Pair(true, "Berhasil dipasangkan! Berikutnya cukup 1-klik tanpa kode.")
-                } else {
-                    Pair(false, "Verifikasi kunci publik gagal.")
-                }
+            } catch (t: Throwable) {
+                lastErr = t.message ?: lastErr
             }
-        } catch (t: Throwable) {
-            Pair(false, "Gagal terhubung ke port $port: ${t.message ?: "Pastikan Debugging Nirkabel aktif"}")
         }
+        return Pair(false, "Gagal terhubung ke port $port: $lastErr")
     }
 
     private fun ByteArrayOutputStream.writeLengthPrefixed(data: ByteArray) {
