@@ -29,14 +29,20 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.*
+import kotlin.concurrent.thread
 
 object LocalAdbEngine {
 
     private const val CMD_CNXN = 0x4e584e43
+    private const val CMD_AUTH = 0x48545541
     private const val CMD_OPEN = 0x4e45504f
     private const val CMD_OKAY = 0x59414b4f
     private const val CMD_CLSE = 0x45534c43
     private const val CMD_WRTE = 0x45545257
+
+    private const val ADB_AUTH_TOKEN = 1
+    private const val ADB_AUTH_SIGNATURE = 2
+    private const val ADB_AUTH_RSAPUBLICKEY = 3
 
     @Volatile
     var discoveredConnectPort: Int = -1
@@ -56,12 +62,17 @@ object LocalAdbEngine {
 
     fun startDiscovery(context: Context, onUpdate: () -> Unit) {
         stopDiscovery()
-        val mgr = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+        val appCtx = context.applicationContext
+        val mgr = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         nsdManager = mgr
 
         connectDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-connect._tcp") { port ->
             discoveredConnectPort = port
-            onUpdate()
+            // Otomatis sambungkan tanpa input kode begitu port Debugging Nirkabel terdeteksi
+            thread {
+                testConnection(appCtx)
+                onUpdate()
+            }
         }
         pairingDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-pairing._tcp") { port ->
             discoveredPairingPort = port
@@ -182,24 +193,63 @@ object LocalAdbEngine {
     fun testConnection(context: Context): Boolean {
         val out = runShellCommand(context, "echo S25_OK")
         isEngineConnected = out.contains("S25_OK")
-        if (isEngineConnected) {
-            runShellCommand(context, "setprop service.adb.tcp.port 5555")
+        if (isEngineConnected && !isLoopbackTcp5555Ready()) {
+            switchDaemonToTcp5555(context)
+            val recheck = runShellCommand(context, "echo S25_OK")
+            isEngineConnected = recheck.contains("S25_OK")
         }
         return isEngineConnected
     }
 
+    private fun isLoopbackTcp5555Ready(): Boolean {
+        return try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", 5555), 500)
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun switchDaemonToTcp5555(context: Context) {
+        val port = discoveredConnectPort
+        if (port <= 0) return
+        try {
+            val factory = buildTlsSocketFactory(context)
+            Socket().use { raw ->
+                raw.connect(InetSocketAddress("127.0.0.1", port), 1500)
+                val tls = factory.createSocket(raw, "127.0.0.1", port, true) as SSLSocket
+                tls.soTimeout = 3500
+                tls.startHandshake()
+                tls.use { sock ->
+                    val input = DataInputStream(sock.getInputStream())
+                    val output = DataOutputStream(sock.getOutputStream())
+                    val banner = "host::features=shell_v2,cmd\u0000".toByteArray(Charsets.UTF_8)
+                    writePacket(output, CMD_CNXN, 0x01000001, 1048576, banner)
+                    if (readPacket(input).cmd == CMD_CNXN) {
+                        writePacket(output, CMD_OPEN, 1, 0, "tcpip:5555\u0000".toByteArray(Charsets.UTF_8))
+                        readPacket(input)
+                    }
+                }
+            }
+            Thread.sleep(600)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun runShellCommand(context: Context, command: String): String {
         val candidatePorts = linkedSetOf<Int>()
-        if (discoveredConnectPort > 0) candidatePorts.add(discoveredConnectPort)
         candidatePorts.add(5555)
+        if (discoveredConnectPort > 0) candidatePorts.add(discoveredConnectPort)
 
         for (port in candidatePorts) {
             try {
                 val result = if (port == 5555) {
                     Socket().use { raw ->
-                        raw.connect(InetSocketAddress("127.0.0.1", 5555), 1200)
+                        raw.connect(InetSocketAddress("127.0.0.1", 5555), 1000)
                         raw.soTimeout = 3500
-                        executeAdbStream(raw, command)
+                        executeAdbStream(context, raw, command)
                     }
                 } else {
                     val factory = buildTlsSocketFactory(context)
@@ -208,7 +258,7 @@ object LocalAdbEngine {
                         val tls = factory.createSocket(raw, "127.0.0.1", port, true) as SSLSocket
                         tls.soTimeout = 4000
                         tls.startHandshake()
-                        tls.use { executeAdbStream(it, command) }
+                        tls.use { executeAdbStream(context, it, command) }
                     }
                 }
                 isEngineConnected = true
@@ -220,15 +270,31 @@ object LocalAdbEngine {
         return ""
     }
 
-    private fun executeAdbStream(socket: Socket, command: String): String {
+    private fun executeAdbStream(context: Context, socket: Socket, command: String): String {
         val input = DataInputStream(socket.getInputStream())
         val output = DataOutputStream(socket.getOutputStream())
 
         val banner = "host::features=shell_v2,cmd\u0000".toByteArray(Charsets.UTF_8)
         writePacket(output, CMD_CNXN, 0x01000001, 1048576, banner)
 
-        val cnxnResp = readPacket(input)
-        if (cnxnResp.cmd != CMD_CNXN) return ""
+        var resp = readPacket(input)
+        var sentSignature = false
+        while (resp.cmd == CMD_AUTH) {
+            if (resp.arg0 == ADB_AUTH_TOKEN && !sentSignature) {
+                val (kp, _) = getOrCreateIdentity(context)
+                val sig = Signature.getInstance("SHA1withRSA").apply {
+                    initSign(kp.private)
+                    update(resp.data)
+                }.sign()
+                writePacket(output, CMD_AUTH, ADB_AUTH_SIGNATURE, 0, sig)
+                sentSignature = true
+            } else if (resp.arg0 == ADB_AUTH_TOKEN) {
+                val pubPayload = buildAndroidRsaKeyString(context).toByteArray(Charsets.UTF_8)
+                writePacket(output, CMD_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, pubPayload)
+            }
+            resp = readPacket(input)
+        }
+        if (resp.cmd != CMD_CNXN) return ""
 
         val localId = 1
         val dest = "shell:$command\u0000".toByteArray(Charsets.UTF_8)
@@ -351,7 +417,7 @@ object LocalAdbEngine {
                 val confirm = readPairingPacket(inp)
                 if (confirm.first == 1) {
                     testConnection(context)
-                    Pair(true, "Berhasil dipasangkan! Engine ADB internal aktif.")
+                    Pair(true, "Berhasil dipasangkan! Berikutnya cukup 1-klik tanpa kode.")
                 } else {
                     Pair(false, "Verifikasi kunci publik gagal.")
                 }
@@ -389,7 +455,7 @@ object LocalAdbEngine {
         return Pair(type, data)
     }
 
-    private fun buildAndroidRsaPeerInfo(context: Context): ByteArray {
+    private fun buildAndroidRsaKeyString(context: Context): String {
         val (kp, _) = getOrCreateIdentity(context)
         val rsaPub = kp.public as RSAPublicKey
         val mod = rsaPub.modulus
@@ -404,9 +470,11 @@ object LocalAdbEngine {
         structBuf.put(toLittleEndian256(rr))
         structBuf.putInt(rsaPub.publicExponent.toInt())
 
-        val b64Key = Base64.encodeToString(structBuf.array(), Base64.NO_WRAP) + " s25@focusguard\u0000"
-        val keyBytes = b64Key.toByteArray(Charsets.UTF_8)
+        return Base64.encodeToString(structBuf.array(), Base64.NO_WRAP) + " s25@focusguard\u0000"
+    }
 
+    private fun buildAndroidRsaPeerInfo(context: Context): ByteArray {
+        val keyBytes = buildAndroidRsaKeyString(context).toByteArray(Charsets.UTF_8)
         return ByteArray(8192).apply {
             this[0] = 0
             System.arraycopy(keyBytes, 0, this, 1, minOf(keyBytes.size, 8191))
