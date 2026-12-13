@@ -68,12 +68,25 @@ object LocalAdbEngine {
     private var pairingDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var activeConnectInfoCallback: Any? = null
     private var activePairingInfoCallback: Any? = null
-    private var onUpdateCallback: (() -> Unit)? = null
+
+    @Volatile
+    private var uiUpdateListener: (() -> Unit)? = null
+
+    @Volatile
+    private var isDiscovering: Boolean = false
+
+    @Volatile
     private var portWaitLatch: CountDownLatch? = null
 
     fun startDiscovery(context: Context, onUpdate: () -> Unit) {
-        stopDiscovery()
-        onUpdateCallback = onUpdate
+        uiUpdateListener = onUpdate
+        ensureDiscoveryStarted(context)
+    }
+
+    private fun ensureDiscoveryStarted(context: Context) {
+        if (isDiscovering && connectDiscoveryListener != null) return
+        stopDiscoveryInternal(clearListener = false)
+
         val appCtx = context.applicationContext
         val mgr = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         nsdManager = mgr
@@ -82,23 +95,39 @@ object LocalAdbEngine {
             discoveredConnectPort = port
             portWaitLatch?.countDown()
             thread {
-                testConnection(appCtx)
-                onUpdateCallback?.invoke()
+                try {
+                    testConnection(appCtx)
+                    uiUpdateListener?.invoke()
+                } catch (_: Throwable) {
+                }
             }
         }
         pairingDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-pairing._tcp", isPairing = true) { port ->
             discoveredPairingPort = port
-            onUpdateCallback?.invoke()
+            try {
+                uiUpdateListener?.invoke()
+            } catch (_: Throwable) {
+            }
         }
 
         try {
             mgr.discoverServices("_adb-tls-connect._tcp", NsdManager.PROTOCOL_DNS_SD, connectDiscoveryListener)
             mgr.discoverServices("_adb-tls-pairing._tcp", NsdManager.PROTOCOL_DNS_SD, pairingDiscoveryListener)
+            isDiscovering = true
         } catch (_: Throwable) {
+            isDiscovering = false
         }
     }
 
     fun stopDiscovery() {
+        stopDiscoveryInternal(clearListener = true)
+    }
+
+    private fun stopDiscoveryInternal(clearListener: Boolean) {
+        if (clearListener) {
+            uiUpdateListener = null
+        }
+        isDiscovering = false
         val mgr = nsdManager ?: return
         try {
             connectDiscoveryListener?.let { mgr.stopServiceDiscovery(it) }
@@ -186,11 +215,9 @@ object LocalAdbEngine {
         if (discoveredConnectPort > 0 || isLoopbackTcp5555Ready()) return
         val latch = CountDownLatch(1)
         portWaitLatch = latch
-        startDiscovery(context) {
-            onUpdateCallback?.invoke()
-        }
+        ensureDiscoveryStarted(context)
         try {
-            latch.await(2200, TimeUnit.MILLISECONDS)
+            latch.await(2000, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         } finally {
             portWaitLatch = null
@@ -269,7 +296,7 @@ object LocalAdbEngine {
             lastConnectHint = "Connected"
             if (!isLoopbackTcp5555Ready() && discoveredConnectPort > 0) {
                 switchDaemonToTcp5555(context)
-                Thread.sleep(1100)
+                try { Thread.sleep(1000) } catch (_: Throwable) {}
                 val recheck = runShellCommand(context, "echo S25_OK")
                 if (recheck.contains("S25_OK")) {
                     isEngineConnected = true
