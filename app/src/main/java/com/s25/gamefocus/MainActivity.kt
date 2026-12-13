@@ -1,6 +1,7 @@
 package com.s25.gamefocus
 
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -10,16 +11,21 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import rikka.shizuku.Shizuku
+import androidx.appcompat.widget.SwitchCompat
 import java.net.InetSocketAddress
 import java.net.Socket
 import kotlin.concurrent.thread
@@ -29,30 +35,42 @@ class MainActivity : AppCompatActivity() {
     data class AppItem(
         val name: String,
         val packageName: String,
+        val icon: Drawable,
         val isGame: Boolean,
         var isBlocked: Boolean
     )
 
     private lateinit var installedApps: List<AppItem>
-    private lateinit var gameSpinner: Spinner
-    private lateinit var statusText: TextView
-    private lateinit var shizukuStatusText: TextView
-    private lateinit var telemetryText: TextView
-    private lateinit var btnShizuku: Button
-    private lateinit var manualContainer: LinearLayout
-    private lateinit var radioBlockAll: RadioButton
-    private lateinit var radioBlockManual: RadioButton
-    private lateinit var switchExtreme: Switch
-    private lateinit var checkCleanRam: CheckBox
-    private lateinit var checkDnd: CheckBox
-    private lateinit var checkAutoLaunch: CheckBox
-    private lateinit var btnStart: Button
-    private lateinit var btnStop: Button
+    private var selectedGame: AppItem? = null
 
-    private var spinnerInitialized = false
+    private lateinit var statusPill: TextView
+    private lateinit var ramMetricValue: TextView
+    private lateinit var pingMetricValue: TextView
+    private lateinit var adbMetricValue: TextView
+    private lateinit var adbSubtitleText: TextView
+    private lateinit var btnPairAdb: Button
+    private lateinit var btnConnectAdb: Button
+
+    private lateinit var heroGameIcon: ImageView
+    private lateinit var heroGameTitle: TextView
+    private lateinit var heroGamePkg: TextView
+
+    private lateinit var tabBlockAll: TextView
+    private lateinit var tabBlockCustom: TextView
+    private lateinit var customListWrapper: LinearLayout
+    private lateinit var appListContainer: LinearLayout
+
+    private lateinit var switchExtreme: SwitchCompat
+    private lateinit var switchBrightness: SwitchCompat
+    private lateinit var brightnessLabel: TextView
+    private lateinit var brightnessSeek: SeekBar
+    private lateinit var switchDnd: SwitchCompat
+    private lateinit var switchAutoLaunch: SwitchCompat
+
+    private lateinit var btnPrimaryAction: Button
+    private lateinit var btnRestoreAction: Button
+
     private var pendingBlockedPackages = arrayListOf<String>()
-    private var pendingGamePackage = ""
-    private var pendingGameName = ""
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -67,24 +85,7 @@ class MainActivity : AppCompatActivity() {
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val running = intent?.getBooleanExtra(GameFirewallVpnService.EXTRA_IS_RUNNING, false) ?: false
-            updateStatusUi(running)
-        }
-    }
-
-    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { updateShizukuUi() }
-    }
-
-    private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread { updateShizukuUi() }
-    }
-
-    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
-        runOnUiThread {
-            updateShizukuUi()
-            if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                Toast.makeText(this, "Shizuku terhubung! Mode Extreme 120Hz siap digunakan.", Toast.LENGTH_SHORT).show()
-            }
+            updateFocusUi(running)
         }
     }
 
@@ -94,16 +95,19 @@ class MainActivity : AppCompatActivity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
         }
 
-        Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
-        Shizuku.addBinderDeadListener(binderDeadListener)
-        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        installedApps = loadInstalledApps()
+        val savedPkg = ProfileStore.getSelectedGame(this)
+        selectedGame = installedApps.firstOrNull { it.packageName == savedPkg } ?: installedApps.firstOrNull()
 
-        installedApps = loadUserAppsWithSavedProfile()
-        buildUi()
-        restoreSavedFormState()
+        buildProHudUi()
+        restoreSavedProfile()
         refreshTelemetry()
-        updateShizukuUi()
-        updateStatusUi(GameFirewallVpnService.isRunning)
+        updateFocusUi(GameFirewallVpnService.isRunning)
+
+        LocalAdbEngine.startDiscovery(this) {
+            runOnUiThread { updateAdbStatusUi() }
+        }
+        checkAdbSilently()
     }
 
     override fun onResume() {
@@ -114,8 +118,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             registerReceiver(stateReceiver, filter)
         }
-        updateStatusUi(GameFirewallVpnService.isRunning)
-        updateShizukuUi()
+        updateFocusUi(GameFirewallVpnService.isRunning)
+        checkAdbSilently()
         refreshTelemetry()
     }
 
@@ -125,13 +129,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        Shizuku.removeBinderReceivedListener(binderReceivedListener)
-        Shizuku.removeBinderDeadListener(binderDeadListener)
-        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        LocalAdbEngine.stopDiscovery()
         super.onDestroy()
     }
 
-    private fun loadUserAppsWithSavedProfile(): List<AppItem> {
+    private fun loadInstalledApps(): List<AppItem> {
         val pm = packageManager
         val packages = pm.getInstalledApplications(PackageManager.GET_META_DATA)
         val validApps = packages.filter { app ->
@@ -140,8 +142,7 @@ class MainActivity : AppCompatActivity() {
                 pm.getLaunchIntentForPackage(app.packageName) != null
         }
 
-        val installedSet = validApps.map { it.packageName }.toSet()
-        ProfileStore.pruneUninstalledPackages(this, installedSet)
+        ProfileStore.pruneUninstalledPackages(this, validApps.map { it.packageName }.toSet())
         val unblockedSet = ProfileStore.getUnblockedPackages(this)
 
         return validApps.map { app ->
@@ -151,307 +152,681 @@ class MainActivity : AppCompatActivity() {
             AppItem(
                 name = pm.getApplicationLabel(app).toString(),
                 packageName = app.packageName,
+                icon = pm.getApplicationIcon(app),
                 isGame = isGame,
                 isBlocked = !unblockedSet.contains(app.packageName)
             )
         }.sortedWith(compareByDescending<AppItem> { it.isGame }.thenBy { it.name.lowercase() })
     }
 
-    private fun buildUi() {
-        val rootScroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F17"))
-            isFillViewport = true
+    private fun buildProHudUi() {
+        val rootLayout = RelativeLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#070B14"))
         }
 
-        val root = LinearLayout(this).apply {
+        // Bottom Sticky Action Bar
+        val bottomBar = LinearLayout(this).apply {
+            id = View.generateViewId()
             orientation = LinearLayout.VERTICAL
-            setPadding(44, 52, 44, 64)
-        }
-        rootScroll.addView(root)
-
-        val title = TextView(this).apply {
-            text = "S25 GAME FOCUS GUARD v3.1"
-            textSize = 21f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#38BDF8"))
-        }
-        root.addView(title)
-
-        val subtitle = TextView(this).apply {
-            text = "Zero-Ping Split Tunnel • Extreme 120Hz • Auto Profile"
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 4, 0, 24)
-        }
-        root.addView(subtitle)
-
-        // Kartu Status & Shizuku
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 26, 32, 26)
+            setPadding(40, 22, 40, 32)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#141B29"))
-                cornerRadius = 26f
+                setColor(Color.parseColor("#0D1322"))
                 setStroke(2, Color.parseColor("#1E293B"))
             }
         }
-        statusText = TextView(this).apply {
-            text = "STATUS: NONAKTIF"
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F87171"))
-        }
-        shizukuStatusText = TextView(this).apply {
-            text = "Shizuku: Memeriksa..."
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 8, 0, 0)
-        }
-        telemetryText = TextView(this).apply {
-            text = "Memeriksa RAM & Ping..."
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 8, 0, 12)
+        val bottomParams = RelativeLayout.LayoutParams(
+            RelativeLayout.LayoutParams.MATCH_PARENT,
+            RelativeLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
         }
 
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnShizuku = Button(this).apply {
-            text = "Hubungkan Shizuku"
-            textSize = 11.5f
-            setOnClickListener { requestShizukuAccess() }
-        }
-        val btnPing = Button(this).apply {
-            text = "Cek Ping"
-            textSize = 11.5f
-            setOnClickListener { refreshTelemetry() }
-        }
-        btnRow.addView(btnShizuku)
-        btnRow.addView(btnPing)
-
-        card.addView(statusText)
-        card.addView(shizukuStatusText)
-        card.addView(telemetryText)
-        card.addView(btnRow)
-        root.addView(card)
-
-        // Bagian 1: Pilih Game (Auto-Save)
-        root.addView(sectionHeader("1. Game Utama (100% Full Speed & Tersimpan)"))
-        gameSpinner = Spinner(this).apply {
-            val labels = installedApps.map { if (it.isGame) "[GAME] ${it.name}" else it.name }
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, labels)
-            setBackgroundColor(Color.parseColor("#1E293B"))
-            setPadding(16, 16, 16, 16)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    if (spinnerInitialized && position in installedApps.indices) {
-                        ProfileStore.setSelectedGame(this@MainActivity, installedApps[position].packageName)
-                    }
-                    spinnerInitialized = true
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
-            }
-        }
-        root.addView(gameSpinner)
-
-        // Bagian 2: Mode Blokir Internet (Auto-Save)
-        root.addView(sectionHeader("2. Pemblokiran Internet Aplikasi Lain"))
-        val radioGroup = RadioGroup(this)
-        radioBlockAll = RadioButton(this).apply {
-            text = "Blokir SEMUA aplikasi lain (Otomatis)"
-            setTextColor(Color.WHITE)
-        }
-        radioBlockManual = RadioButton(this).apply {
-            text = "Pilih manual (Hapus centang untuk izinkan)"
-            setTextColor(Color.WHITE)
-        }
-        radioGroup.addView(radioBlockAll)
-        radioGroup.addView(radioBlockManual)
-        root.addView(radioGroup)
-
-        manualContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(24, 12, 12, 12)
-        }
-        installedApps.forEach { item ->
-            val cb = CheckBox(this).apply {
-                text = "${item.name}"
-                textSize = 13f
-                setTextColor(Color.parseColor("#CBD5E1"))
-                isChecked = item.isBlocked
-                setOnCheckedChangeListener { _, checked ->
-                    item.isBlocked = checked
-                    val currentUnblocked = ProfileStore.getUnblockedPackages(this@MainActivity)
-                    if (checked) {
-                        currentUnblocked.remove(item.packageName)
-                    } else {
-                        currentUnblocked.add(item.packageName)
-                    }
-                    ProfileStore.setUnblockedPackages(this@MainActivity, currentUnblocked)
-                }
-            }
-            manualContainer.addView(cb)
-        }
-        root.addView(manualContainer)
-
-        radioGroup.setOnCheckedChangeListener { _, checkedId ->
-            val isAll = checkedId == radioBlockAll.id
-            ProfileStore.setBlockAll(this, isAll)
-            manualContainer.visibility = if (isAll) View.GONE else View.VISIBLE
-        }
-
-        // Bagian 3: Extreme Unthrottled Mode
-        root.addView(sectionHeader("3. Performa Puncak & Fokus"))
-        val extremeCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(28, 22, 28, 22)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#271515"))
-                cornerRadius = 22f
-                setStroke(2, Color.parseColor("#F97316"))
-            }
-        }
-        switchExtreme = Switch(this).apply {
-            text = "MODE EXTREME: Performa Puncak & Abaikan Batas Panas (120Hz + 0x Animasi)"
-            textSize = 13.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#FDBA74"))
-            setOnCheckedChangeListener { _, checked ->
-                ProfileStore.setExtremeMode(this@MainActivity, checked)
-            }
-        }
-        val extremeHint = TextView(this).apply {
-            text = "Mengunci CPU/GPU puncak, menonaktifkan thermal throttling OS, mengunci 120Hz, & mematikan aplikasi latar belakang via Shizuku. Aktifkan 'Jeda Pengisian Daya USB' di Game Booster jika bermain sambil mengisi daya."
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#FED7AA"))
-            setPadding(0, 10, 0, 0)
-        }
-        extremeCard.addView(switchExtreme)
-        extremeCard.addView(extremeHint)
-        root.addView(extremeCard)
-
-        checkCleanRam = CheckBox(this).apply {
-            text = "Bersihkan proses latar belakang standar"
-            setTextColor(Color.WHITE)
-            setPadding(0, 16, 0, 0)
-            setOnCheckedChangeListener { _, checked -> ProfileStore.setCleanRam(this@MainActivity, checked) }
-        }
-        checkDnd = CheckBox(this).apply {
-            text = "Aktifkan Jangan Ganggu (Sembunyikan pop-up notifikasi)"
-            setTextColor(Color.WHITE)
-            setOnCheckedChangeListener { _, checked -> ProfileStore.setDndMode(this@MainActivity, checked) }
-        }
-        checkAutoLaunch = CheckBox(this).apply {
-            text = "Buka game otomatis (Picu Samsung Game Booster)"
-            setTextColor(Color.WHITE)
-            setOnCheckedChangeListener { _, checked -> ProfileStore.setAutoLaunch(this@MainActivity, checked) }
-        }
-        root.addView(checkCleanRam)
-        root.addView(checkDnd)
-        root.addView(checkAutoLaunch)
-
-        // Tombol Aksi Utama
-        btnStart = Button(this).apply {
-            text = "AKTIFKAN FOKUS & MAIN SEKARANG"
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#0B0F17"))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#22D3EE"))
-                cornerRadius = 24f
-            }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 32 }
-            layoutParams = lp
-            setOnClickListener { prepareAndStart() }
-        }
-        root.addView(btnStart)
-
-        btnStop = Button(this).apply {
-            text = "MATIKAN BLOKIR & PULIHKAN PERANGKAT"
+        btnPrimaryAction = Button(this).apply {
+            text = "⚡ AKTIFKAN PERFORMA PUNCAK & FOKUS"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#06101D"))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.parseColor("#22D3EE"), Color.parseColor("#38BDF8"))
+            ).apply { cornerRadius = 28f }
+            setOnClickListener { prepareAndStart() }
+        }
+
+        btnRestoreAction = Button(this).apply {
+            text = "■ MATIKAN BLOKIR & PULIHKAN SISTEM"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
+            visibility = View.GONE
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EF4444"))
-                cornerRadius = 24f
+                setColor(Color.parseColor("#DC2626"))
+                cornerRadius = 28f
             }
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 18 }
+            ).apply { topMargin = 14 }
             layoutParams = lp
             setOnClickListener { stopFocusMode() }
         }
-        root.addView(btnStop)
 
-        setContentView(rootScroll)
-    }
+        bottomBar.addView(btnPrimaryAction)
+        bottomBar.addView(btnRestoreAction)
+        rootLayout.addView(bottomBar, bottomParams)
 
-    private fun restoreSavedFormState() {
-        val savedGamePkg = ProfileStore.getSelectedGame(this)
-        if (savedGamePkg.isNotEmpty()) {
-            val idx = installedApps.indexOfFirst { it.packageName == savedGamePkg }
-            if (idx >= 0) {
-                gameSpinner.setSelection(idx)
-            }
+        // Scrollable Content
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+        }
+        val scrollParams = RelativeLayout.LayoutParams(
+            RelativeLayout.LayoutParams.MATCH_PARENT,
+            RelativeLayout.LayoutParams.MATCH_PARENT
+        ).apply {
+            addRule(RelativeLayout.ABOVE, bottomBar.id)
         }
 
-        val blockAll = ProfileStore.isBlockAll(this)
-        radioBlockAll.isChecked = blockAll
-        radioBlockManual.isChecked = !blockAll
-        manualContainer.visibility = if (blockAll) View.GONE else View.VISIBLE
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 44, 40, 40)
+        }
+        scrollView.addView(content)
+        rootLayout.addView(scrollView, scrollParams)
 
-        switchExtreme.isChecked = ProfileStore.isExtremeMode(this)
-        checkCleanRam.isChecked = ProfileStore.isCleanRam(this)
-        checkDnd.isChecked = ProfileStore.isDndMode(this)
-        checkAutoLaunch.isChecked = ProfileStore.isAutoLaunch(this)
-    }
-
-    private fun sectionHeader(label: String): TextView {
-        return TextView(this).apply {
-            text = label
-            textSize = 14.5f
+        // --- TOP HUD HEADER ---
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val badgeText = TextView(this).apply {
+            text = "GALAXY S25 ULTRA • STANDALONE v4.0"
+            textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setPadding(0, 28, 0, 10)
+            setTextColor(Color.parseColor("#22D3EE"))
+        }
+        val mainTitle = TextView(this).apply {
+            text = "FOCUS GUARD PRO"
+            textSize = 21f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }
+        titleCol.addView(badgeText)
+        titleCol.addView(mainTitle)
+
+        statusPill = TextView(this).apply {
+            text = "● STANDBY"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(24, 10, 24, 10)
+            setTextColor(Color.parseColor("#94A3B8"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#131C2E"))
+                cornerRadius = 50f
+                setStroke(2, Color.parseColor("#1E293B"))
+            }
+        }
+        headerRow.addView(titleCol)
+        headerRow.addView(statusPill)
+        content.addView(headerRow)
+
+        // --- 3-COLUMN TELEMETRY GRID ---
+        val metricsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 26 }
+            layoutParams = lp
+        }
+
+        ramMetricValue = TextView(this)
+        pingMetricValue = TextView(this)
+        adbMetricValue = TextView(this)
+
+        metricsRow.addView(createMetricBox("FREE RAM", ramMetricValue, "#38BDF8", 0, 8) { refreshTelemetry() })
+        metricsRow.addView(createMetricBox("LIVE PING", pingMetricValue, "#34D399", 8, 8) { refreshTelemetry() })
+        metricsRow.addView(createMetricBox("ADB ENGINE", adbMetricValue, "#FBBF24", 8, 0) { checkAdbSilently() })
+        content.addView(metricsRow)
+
+        // --- BUILT-IN WIRELESS ADB CARD (TANPA SHIZUKU) ---
+        val adbCard = createCard("#0F172A", "#1E293B", 22)
+        val adbHeader = TextView(this).apply {
+            text = "ENGINE SISTEM INTERNAL (TANPA SHIZUKU)"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
+        }
+        adbSubtitleText = TextView(this).apply {
+            text = "Memeriksa koneksi Debugging Nirkabel internal..."
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 6, 0, 16)
+        }
+        val adbBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnPairAdb = Button(this).apply {
+            text = "Pasangkan (Kode 6 Digit)"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#06101D"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#38BDF8"))
+                cornerRadius = 18f
+            }
+            setPadding(24, 8, 24, 8)
+            setOnClickListener { showWirelessPairingDialog() }
+        }
+        btnConnectAdb = Button(this).apply {
+            text = "Hubungkan Ulang"
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E293B"))
+                cornerRadius = 18f
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = 14 }
+            layoutParams = lp
+            setPadding(24, 8, 24, 8)
+            setOnClickListener {
+                Toast.makeText(this@MainActivity, "Menghubungkan ke ADB internal...", Toast.LENGTH_SHORT).show()
+                checkAdbSilently()
+            }
+        }
+        adbBtnRow.addView(btnPairAdb)
+        adbBtnRow.addView(btnConnectAdb)
+        adbCard.addView(adbHeader)
+        adbCard.addView(adbSubtitleText)
+        adbCard.addView(adbBtnRow)
+        content.addView(adbCard)
+
+        // --- HERO GAME SELECTOR CARD ---
+        content.addView(sectionLabel("1. TARGET GAME UTAMA (0 MS TAMBAHAN PING)"))
+        val heroCard = createCard("#11192C", "#22D3EE", 8).apply {
+            setOnClickListener { showGamePickerDialog() }
+        }
+        val heroRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        heroGameIcon = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(116, 116)
+        }
+        val heroInfoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 0, 12, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        heroGameTitle = TextView(this).apply {
+            textSize = 16.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }
+        heroGamePkg = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        heroInfoCol.addView(heroGameTitle)
+        heroInfoCol.addView(heroGamePkg)
+
+        val changeChip = TextView(this).apply {
+            text = "Ganti ▾"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#22D3EE"))
+            setPadding(20, 12, 20, 12)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0B1324"))
+                cornerRadius = 20f
+                setStroke(2, Color.parseColor("#22D3EE"))
+            }
+        }
+        heroRow.addView(heroGameIcon)
+        heroRow.addView(heroInfoCol)
+        heroRow.addView(changeChip)
+        heroCard.addView(heroRow)
+        content.addView(heroCard)
+
+        // --- ZERO-PING NETWORK BLOCKER CARD ---
+        content.addView(sectionLabel("2. PEMBLOKIR INTERNET APLIKASI LAIN"))
+        val netCard = createCard("#0F172A", "#1E293B", 8)
+
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(6, 6, 6, 6)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#070B14"))
+                cornerRadius = 20f
+            }
+        }
+        tabBlockAll = TextView(this).apply {
+            text = "Blokir Semua App"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, 18, 0, 18)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { setBlockMode(true) }
+        }
+        tabBlockCustom = TextView(this).apply {
+            text = "Pilih Pengecualian"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, 18, 0, 18)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { setBlockMode(false) }
+        }
+        tabRow.addView(tabBlockAll)
+        tabRow.addView(tabBlockCustom)
+        netCard.addView(tabRow)
+
+        customListWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, 18, 0, 0)
+        }
+        val searchBox = EditText(this).apply {
+            hint = "Cari aplikasi (misal: Discord, WhatsApp)..."
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setPadding(24, 18, 24, 18)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#070B14"))
+                cornerRadius = 18f
+                setStroke(2, Color.parseColor("#1E293B"))
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    renderAppToggleList(s?.toString() ?: "")
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        appListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 12, 0, 0)
+        }
+        customListWrapper.addView(searchBox)
+        customListWrapper.addView(appListContainer)
+        netCard.addView(customListWrapper)
+        content.addView(netCard)
+
+        // --- EXTREME UNTHROTTLED & DISPLAY CARDS ---
+        content.addView(sectionLabel("3. PERFORMA PUNCAK & KONTROL LAYAR"))
+
+        val extremeCard = createCard("#1F1012", "#F97316", 8)
+        switchExtreme = SwitchCompat(this).apply {
+            text = "EXTREME UNTHROTTLED (Abaikan Panas)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FDBA74"))
+            setOnCheckedChangeListener { _, checked -> ProfileStore.setExtremeMode(this@MainActivity, checked) }
+        }
+        val extremeDesc = TextView(this).apply {
+            text = "Kunci CPU/GPU puncak, nonaktifkan thermal throttling OS, kunci layar 120Hz konstan, animasi 0x, & hentikan paksa aplikasi terblokir."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#FED7AA"))
+            setPadding(0, 8, 0, 0)
+        }
+        extremeCard.addView(switchExtreme)
+        extremeCard.addView(extremeDesc)
+        content.addView(extremeCard)
+
+        val brightCard = createCard("#0C1926", "#0284C7", 18)
+        switchBrightness = SwitchCompat(this).apply {
+            text = "ANTI-DIM DISPLAY LOCK (Tanpa Wi-Fi)"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setOnCheckedChangeListener { _, checked ->
+                ProfileStore.setBrightnessLock(this@MainActivity, checked)
+                if (checked && !Settings.System.canWrite(this@MainActivity)) {
+                    Toast.makeText(this@MainActivity, "Izinkan 'Ubah pengaturan sistem' untuk S25 Focus Guard Pro", Toast.LENGTH_LONG).show()
+                    startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            }
+        }
+        brightnessLabel = TextView(this).apply {
+            text = "Kunci Kecerahan Layar: 85% (Cegah layar redup saat panas)"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#BAE6FD"))
+            setPadding(0, 8, 0, 8)
+        }
+        brightnessSeek = SeekBar(this).apply {
+            max = 70 // 30%..100%
+            progress = 55
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val pct = 30 + p
+                    brightnessLabel.text = "Kunci Kecerahan Layar: $pct% (Cegah layar redup saat panas)"
+                    if (fromUser) ProfileStore.setBrightnessLevel(this@MainActivity, pct)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        brightCard.addView(switchBrightness)
+        brightCard.addView(brightnessLabel)
+        brightCard.addView(brightnessSeek)
+        content.addView(brightCard)
+
+        val extraCard = createCard("#0F172A", "#1E293B", 18)
+        switchDnd = SwitchCompat(this).apply {
+            text = "Mode Jangan Ganggu (Blokir notifikasi pop-up)"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, checked -> ProfileStore.setDndMode(this@MainActivity, checked) }
+        }
+        switchAutoLaunch = SwitchCompat(this).apply {
+            text = "Buka game otomatis (Picu Samsung Game Booster)"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setPadding(0, 14, 0, 0)
+            setOnCheckedChangeListener { _, checked -> ProfileStore.setAutoLaunch(this@MainActivity, checked) }
+        }
+        extraCard.addView(switchDnd)
+        extraCard.addView(switchAutoLaunch)
+        content.addView(extraCard)
+
+        setContentView(rootLayout)
+    }
+
+    private fun createMetricBox(
+        title: String,
+        valueView: TextView,
+        accentHex: String,
+        marginLeft: Int,
+        marginRight: Int,
+        onClick: () -> Unit
+    ): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(22, 18, 22, 18)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = 20f
+                setStroke(2, Color.parseColor("#1E293B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = marginLeft
+                rightMargin = marginRight
+            }
+            val lbl = TextView(this@MainActivity).apply {
+                text = title
+                textSize = 10f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#64748B"))
+            }
+            valueView.apply {
+                text = "..."
+                textSize = 14.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(accentHex))
+                setPadding(0, 4, 0, 0)
+            }
+            addView(lbl)
+            addView(valueView)
+            setOnClickListener { onClick() }
         }
     }
 
-    private fun updateShizukuUi() {
-        when {
-            SystemTuner.isShizukuReady() -> {
-                shizukuStatusText.text = "Shizuku: TERHUBUNG (Mode Extreme Siap)"
-                shizukuStatusText.setTextColor(Color.parseColor("#34D399"))
-                btnShizuku.visibility = View.GONE
+    private fun createCard(bgHex: String, strokeHex: String, topMarginPx: Int): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 24, 28, 24)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = 24f
+                setStroke(2, Color.parseColor(strokeHex))
             }
-            SystemTuner.isShizukuBinderAlive() -> {
-                shizukuStatusText.text = "Shizuku: AKTIF (Belum Diizinkan)"
-                shizukuStatusText.setTextColor(Color.parseColor("#FBBF24"))
-                btnShizuku.visibility = View.VISIBLE
-                btnShizuku.text = "Izinkan Shizuku"
-            }
-            else -> {
-                shizukuStatusText.text = "Shizuku: BELUM JALAN (Jalankan aplikasi Shizuku dulu)"
-                shizukuStatusText.setTextColor(Color.parseColor("#94A3B8"))
-                btnShizuku.visibility = View.VISIBLE
-                btnShizuku.text = "Cek Shizuku"
-            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topMarginPx }
         }
     }
 
-    private fun requestShizukuAccess() {
-        if (!SystemTuner.isShizukuBinderAlive()) {
-            Toast.makeText(this, "Buka aplikasi Shizuku terlebih dahulu dan tekan 'Mulai'.", Toast.LENGTH_LONG).show()
-            updateShizukuUi()
-            return
+    private fun sectionLabel(textStr: String): TextView {
+        return TextView(this).apply {
+            text = textStr
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(4, 28, 0, 6)
         }
-        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            Shizuku.requestPermission(2502)
+    }
+
+    private fun restoreSavedProfile() {
+        updateHeroGameCard()
+        setBlockMode(ProfileStore.isBlockAll(this))
+        switchExtreme.isChecked = ProfileStore.isExtremeMode(this)
+        switchBrightness.isChecked = ProfileStore.isBrightnessLock(this)
+        val savedBright = ProfileStore.getBrightnessLevel(this)
+        brightnessSeek.progress = (savedBright - 30).coerceIn(0, 70)
+        brightnessLabel.text = "Kunci Kecerahan Layar: $savedBright% (Cegah layar redup saat panas)"
+        switchDnd.isChecked = ProfileStore.isDndMode(this)
+        switchAutoLaunch.isChecked = ProfileStore.isAutoLaunch(this)
+    }
+
+    private fun updateHeroGameCard() {
+        val g = selectedGame
+        if (g != null) {
+            heroGameIcon.setImageDrawable(g.icon)
+            heroGameTitle.text = g.name
+            heroGamePkg.text = g.packageName
         } else {
-            updateShizukuUi()
+            heroGameTitle.text = "Belum ada game dipilih"
+            heroGamePkg.text = "Ketuk untuk memilih aplikasi"
+        }
+    }
+
+    private fun setBlockMode(blockAll: Boolean) {
+        ProfileStore.setBlockAll(this, blockAll)
+        if (blockAll) {
+            tabBlockAll.setTextColor(Color.parseColor("#06101D"))
+            tabBlockAll.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#22D3EE"))
+                cornerRadius = 16f
+            }
+            tabBlockCustom.setTextColor(Color.parseColor("#94A3B8"))
+            tabBlockCustom.background = null
+            customListWrapper.visibility = View.GONE
+        } else {
+            tabBlockCustom.setTextColor(Color.parseColor("#06101D"))
+            tabBlockCustom.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#22D3EE"))
+                cornerRadius = 16f
+            }
+            tabBlockAll.setTextColor(Color.parseColor("#94A3B8"))
+            tabBlockAll.background = null
+            customListWrapper.visibility = View.VISIBLE
+            renderAppToggleList("")
+        }
+    }
+
+    private fun renderAppToggleList(filter: String) {
+        appListContainer.removeAllViews()
+        val query = filter.trim().lowercase()
+        val targetPkg = selectedGame?.packageName ?: ""
+
+        installedApps.filter {
+            it.packageName != targetPkg && (query.isEmpty() || it.name.lowercase().contains(query))
+        }.forEach { item ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(8, 14, 8, 14)
+            }
+            val iconView = ImageView(this).apply {
+                setImageDrawable(item.icon)
+                layoutParams = LinearLayout.LayoutParams(72, 72)
+            }
+            val nameView = TextView(this).apply {
+                text = item.name
+                textSize = 13.5f
+                setTextColor(Color.WHITE)
+                setPadding(20, 0, 12, 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val toggle = SwitchCompat(this).apply {
+                isChecked = item.isBlocked
+                setOnCheckedChangeListener { _, checked ->
+                    item.isBlocked = checked
+                    val unblocked = ProfileStore.getUnblockedPackages(this@MainActivity)
+                    if (checked) unblocked.remove(item.packageName) else unblocked.add(item.packageName)
+                    ProfileStore.setUnblockedPackages(this@MainActivity, unblocked)
+                }
+            }
+            row.addView(iconView)
+            row.addView(nameView)
+            row.addView(toggle)
+            appListContainer.addView(row)
+        }
+    }
+
+    private fun showGamePickerDialog() {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 28, 36, 20)
+            setBackgroundColor(Color.parseColor("#0F172A"))
+        }
+        val searchInput = EditText(this).apply {
+            hint = "Ketik nama game..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+        }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 720)
+        }
+        val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(listLayout)
+        wrapper.addView(searchInput)
+        wrapper.addView(scroll)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Pilih Game Target")
+            .setView(wrapper)
+            .create()
+
+        fun populate(q: String) {
+            listLayout.removeAllViews()
+            installedApps.filter { q.isEmpty() || it.name.lowercase().contains(q.lowercase()) }.forEach { app ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(8, 18, 8, 18)
+                    setOnClickListener {
+                        selectedGame = app
+                        ProfileStore.setSelectedGame(this@MainActivity, app.packageName)
+                        updateHeroGameCard()
+                        if (!ProfileStore.isBlockAll(this@MainActivity)) renderAppToggleList("")
+                        dialog.dismiss()
+                    }
+                }
+                val iv = ImageView(this).apply {
+                    setImageDrawable(app.icon)
+                    layoutParams = LinearLayout.LayoutParams(84, 84)
+                }
+                val tv = TextView(this).apply {
+                    text = if (app.isGame) "★ ${app.name}" else app.name
+                    textSize = 14.5f
+                    setTextColor(if (app.isGame) Color.parseColor("#38BDF8") else Color.WHITE)
+                    setPadding(22, 0, 0, 0)
+                }
+                row.addView(iv)
+                row.addView(tv)
+                listLayout.addView(row)
+            }
+        }
+
+        populate("")
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                populate(s?.toString() ?: "")
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        dialog.show()
+    }
+
+    private fun showWirelessPairingDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 28, 40, 16)
+        }
+        val info = TextView(this).apply {
+            text = "Buka Pengaturan → Opsi Pengembang → Debugging Nirkabel → Pasangkan perangkat dengan kode penyandingan, lalu masukkan port & 6 digit kode di bawah:"
+            textSize = 12.5f
+            setPadding(0, 0, 0, 20)
+        }
+        val portInput = EditText(this).apply {
+            hint = "Port Pairing (contoh: 37415)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            if (LocalAdbEngine.discoveredPairingPort > 0) {
+                setText(LocalAdbEngine.discoveredPairingPort.toString())
+            }
+        }
+        val codeInput = EditText(this).apply {
+            hint = "Kode Pairing 6 Digit"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        box.addView(info)
+        box.addView(portInput)
+        box.addView(codeInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Pasangkan Engine ADB Internal")
+            .setView(box)
+            .setPositiveButton("Pasangkan Sekarang") { _, _ ->
+                val port = portInput.text.toString().trim().toIntOrNull() ?: -1
+                val code = codeInput.text.toString().trim()
+                if (port <= 0 || code.length != 6) {
+                    Toast.makeText(this, "Masukkan port dan 6 digit kode yang valid.", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                Toast.makeText(this, "Menyandingkan perangkat...", Toast.LENGTH_SHORT).show()
+                thread {
+                    val res = LocalAdbEngine.pairWithCode(applicationContext, port, code)
+                    runOnUiThread {
+                        Toast.makeText(this, res.second, Toast.LENGTH_LONG).show()
+                        updateAdbStatusUi()
+                    }
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun checkAdbSilently() {
+        thread {
+            LocalAdbEngine.testConnection(applicationContext)
+            runOnUiThread { updateAdbStatusUi() }
+        }
+    }
+
+    private fun updateAdbStatusUi() {
+        if (LocalAdbEngine.isEngineConnected) {
+            adbMetricValue.text = "ACTIVE"
+            adbMetricValue.setTextColor(Color.parseColor("#34D399"))
+            adbSubtitleText.text = "Engine ADB internal terhubung! Extreme Unthrottled & 120Hz siap."
+            adbSubtitleText.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            adbMetricValue.text = "PAIR"
+            adbMetricValue.setTextColor(Color.parseColor("#FBBF24"))
+            val portHint = if (LocalAdbEngine.discoveredPairingPort > 0) {
+                " (Port pairing ${LocalAdbEngine.discoveredPairingPort} terdeteksi)"
+            } else ""
+            adbSubtitleText.text = "Pasangkan 1x via Debugging Nirkabel untuk mengaktifkan Extreme Mode$portHint."
+            adbSubtitleText.setTextColor(Color.parseColor("#94A3B8"))
         }
     }
 
@@ -460,45 +835,32 @@ class MainActivity : AppCompatActivity() {
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
         val availGb = memInfo.availMem / (1024.0 * 1024.0 * 1024.0)
-        val totalGb = memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)
+        ramMetricValue.text = String.format("%.1f GB", availGb)
 
-        telemetryText.text = String.format("RAM Bebas: %.1f GB / %.1f GB | Mengukur ping...", availGb, totalGb)
+        pingMetricValue.text = "..."
         thread {
             val pingMs = try {
                 val start = System.currentTimeMillis()
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress("1.1.1.1", 53), 2000)
-                }
+                Socket().use { s -> s.connect(InetSocketAddress("1.1.1.1", 53), 2000) }
                 "${System.currentTimeMillis() - start} ms"
             } catch (_: Exception) {
-                "Timeout"
+                "N/A"
             }
-            runOnUiThread {
-                telemetryText.text = String.format("RAM Bebas: %.1f GB / %.1f GB | Ping: %s", availGb, totalGb, pingMs)
-            }
+            runOnUiThread { pingMetricValue.text = pingMs }
         }
     }
 
     private fun prepareAndStart() {
-        if (installedApps.isEmpty()) {
-            Toast.makeText(this, "Tidak ada aplikasi yang terdeteksi.", Toast.LENGTH_SHORT).show()
+        val game = selectedGame ?: run {
+            Toast.makeText(this, "Pilih game target terlebih dahulu.", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val selectedGame = installedApps[gameSpinner.selectedItemPosition]
-        pendingGamePackage = selectedGame.packageName
-        pendingGameName = selectedGame.name
-        ProfileStore.setSelectedGame(this, pendingGamePackage)
-
         val blocked = arrayListOf<String>()
-        if (radioBlockAll.isChecked) {
-            installedApps.forEach {
-                if (it.packageName != pendingGamePackage) blocked.add(it.packageName)
-            }
+        if (ProfileStore.isBlockAll(this)) {
+            installedApps.forEach { if (it.packageName != game.packageName) blocked.add(it.packageName) }
         } else {
-            installedApps.forEach {
-                if (it.isBlocked && it.packageName != pendingGamePackage) blocked.add(it.packageName)
-            }
+            installedApps.forEach { if (it.isBlocked && it.packageName != game.packageName) blocked.add(it.packageName) }
         }
 
         if (blocked.isEmpty()) {
@@ -507,10 +869,10 @@ class MainActivity : AppCompatActivity() {
         }
         pendingBlockedPackages = blocked
 
-        if (checkDnd.isChecked) {
+        if (switchDnd.isChecked) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (!nm.isNotificationPolicyAccessGranted) {
-                Toast.makeText(this, "Izinkan akses Jangan Ganggu untuk S25 Game Focus Guard", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Izinkan akses Jangan Ganggu terlebih dahulu.", Toast.LENGTH_LONG).show()
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                 return
             }
@@ -525,42 +887,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun executeBoostAndVpn() {
-        val wantExtreme = switchExtreme.isChecked
-        val shizukuOk = SystemTuner.isShizukuReady()
+        val game = selectedGame ?: return
 
-        if (wantExtreme && !shizukuOk) {
-            Toast.makeText(this, "Shizuku belum aktif: menjalankan pemblokir internet & booster standar.", Toast.LENGTH_LONG).show()
-        }
-
-        if (checkCleanRam.isChecked) {
+        if (ProfileStore.isCleanRam(this)) {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             pendingBlockedPackages.forEach { pkg ->
-                try {
-                    am.killBackgroundProcesses(pkg)
-                } catch (_: Exception) {
-                }
+                try { am.killBackgroundProcesses(pkg) } catch (_: Exception) {}
             }
         }
 
-        if (checkDnd.isChecked) {
+        if (switchDnd.isChecked) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.isNotificationPolicyAccessGranted) {
                 nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
             }
         }
 
-        // Jalankan Shizuku Extreme Mode + VPN Lokal
         thread {
-            val extremeApplied = if (wantExtreme && shizukuOk) {
-                SystemTuner.applyExtremePerformance(applicationContext, pendingGamePackage, pendingBlockedPackages)
-            } else false
+            val extremeOk = SystemTuner.applyPerformanceAndDisplay(
+                context = applicationContext,
+                gamePackage = game.packageName,
+                blockedPackages = pendingBlockedPackages,
+                useExtremeAdb = switchExtreme.isChecked,
+                lockBrightness = switchBrightness.isChecked,
+                brightnessPercent = ProfileStore.getBrightnessLevel(applicationContext)
+            )
 
             runOnUiThread {
+                updateAdbStatusUi()
                 val serviceIntent = Intent(this, GameFirewallVpnService::class.java).apply {
                     action = GameFirewallVpnService.ACTION_START
                     putStringArrayListExtra(GameFirewallVpnService.EXTRA_BLOCKED_PACKAGES, pendingBlockedPackages)
-                    putExtra(GameFirewallVpnService.EXTRA_GAME_NAME, pendingGameName)
-                    putExtra(GameFirewallVpnService.EXTRA_EXTREME_ACTIVE, extremeApplied)
+                    putExtra(GameFirewallVpnService.EXTRA_GAME_NAME, game.name)
+                    putExtra(GameFirewallVpnService.EXTRA_EXTREME_ACTIVE, extremeOk)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(serviceIntent)
@@ -568,11 +927,10 @@ class MainActivity : AppCompatActivity() {
                     startService(serviceIntent)
                 }
 
-                if (checkAutoLaunch.isChecked && pendingGamePackage.isNotEmpty()) {
-                    val launchIntent = packageManager.getLaunchIntentForPackage(pendingGamePackage)
-                    if (launchIntent != null) {
-                        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(launchIntent)
+                if (switchAutoLaunch.isChecked) {
+                    packageManager.getLaunchIntentForPackage(game.packageName)?.let {
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(it)
                     }
                 }
             }
@@ -580,25 +938,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopFocusMode() {
-        val stopIntent = Intent(this, GameFirewallVpnService::class.java).apply {
+        startService(Intent(this, GameFirewallVpnService::class.java).apply {
             action = GameFirewallVpnService.ACTION_STOP
-        }
-        startService(stopIntent)
-        updateStatusUi(false)
-        Toast.makeText(this, "Internet, suhu sistem, dan layar adaptif telah dipulihkan.", Toast.LENGTH_SHORT).show()
+        })
+        updateFocusUi(false)
+        Toast.makeText(this, "Internet, layar adaptif, dan manajemen suhu telah dipulihkan.", Toast.LENGTH_SHORT).show()
     }
 
-    private fun updateStatusUi(running: Boolean) {
+    private fun updateFocusUi(running: Boolean) {
         if (running) {
-            statusText.text = "STATUS: AKTIF (FOKUS & BOOST BERJALAN)"
-            statusText.setTextColor(Color.parseColor("#34D399"))
-            btnStop.isEnabled = true
-            btnStop.alpha = 1.0f
+            statusPill.text = "● EXTREME ACTIVE"
+            statusPill.setTextColor(Color.parseColor("#34D399"))
+            btnRestoreAction.visibility = View.VISIBLE
         } else {
-            statusText.text = "STATUS: NONAKTIF"
-            statusText.setTextColor(Color.parseColor("#F87171"))
-            btnStop.isEnabled = false
-            btnStop.alpha = 0.45f
+            statusPill.text = "● STANDBY"
+            statusPill.setTextColor(Color.parseColor("#94A3B8"))
+            btnRestoreAction.visibility = View.GONE
         }
     }
 }
