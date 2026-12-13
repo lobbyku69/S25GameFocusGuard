@@ -3,6 +3,7 @@ package com.s25.gamefocus
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Base64
 import org.bouncycastle.asn1.x500.X500Name
@@ -15,7 +16,9 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.math.BigInteger
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -36,6 +39,10 @@ import javax.net.ssl.*
 import kotlin.concurrent.thread
 
 object LocalAdbEngine {
+
+    private const val PREFS_NAME = "s25_adb_engine_prefs"
+    private const val KEY_LAST_CONNECT_PORT = "last_connect_port"
+    private const val KEY_LAST_WORKING_HOST = "last_working_host"
 
     private const val CMD_CNXN = 0x4e584e43
     private const val CMD_AUTH = 0x48545541
@@ -72,6 +79,7 @@ object LocalAdbEngine {
     private var lastWorkingHost: String = "127.0.0.1"
 
     private var nsdManager: NsdManager? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var connectDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var pairingDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var activeConnectInfoCallback: Any? = null
@@ -86,7 +94,52 @@ object LocalAdbEngine {
     @Volatile
     private var portWaitLatch: CountDownLatch? = null
 
+    private fun loadSavedState(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (discoveredConnectPort <= 0) {
+            val savedPort = prefs.getInt(KEY_LAST_CONNECT_PORT, -1)
+            if (savedPort > 0) discoveredConnectPort = savedPort
+        }
+        val savedHost = prefs.getString(KEY_LAST_WORKING_HOST, null)
+        if (!savedHost.isNullOrBlank()) {
+            lastWorkingHost = savedHost
+            discoveredHosts.add(savedHost)
+        }
+        collectKernelIpv4Addresses().forEach { discoveredHosts.add(it) }
+    }
+
+    private fun saveWorkingEndpoint(context: Context, host: String, port: Int) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().apply {
+            if (host.isNotBlank()) putString(KEY_LAST_WORKING_HOST, host)
+            if (port > 0 && port != 5555) putInt(KEY_LAST_CONNECT_PORT, port)
+            apply()
+        }
+    }
+
+    private fun collectKernelIpv4Addresses(): List<String> {
+        val result = mutableListOf("127.0.0.1")
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return result
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address) {
+                        val ip = addr.hostAddress ?: continue
+                        if (ip.isNotBlank()) result.add(ip)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return result
+    }
+
     fun startDiscovery(context: Context, onUpdate: () -> Unit) {
+        loadSavedState(context)
         uiUpdateListener = onUpdate
         ensureDiscoveryStarted(context)
     }
@@ -96,12 +149,26 @@ object LocalAdbEngine {
         stopDiscoveryInternal(clearListener = false)
 
         val appCtx = context.applicationContext
+        try {
+            val wifiMgr = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (multicastLock == null && wifiMgr != null) {
+                multicastLock = wifiMgr.createMulticastLock("s25_adb_mdns").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) {
+                multicastLock?.acquire()
+            }
+        } catch (_: Throwable) {
+        }
+
         val mgr = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         nsdManager = mgr
 
         connectDiscoveryListener = createDiscoveryListener(mgr, "_adb-tls-connect._tcp", isPairing = false) { port, hosts ->
             discoveredConnectPort = port
             hosts.forEach { if (it.isNotBlank()) discoveredHosts.add(it) }
+            saveWorkingEndpoint(appCtx, hosts.firstOrNull { it != "127.0.0.1" } ?: "127.0.0.1", port)
             portWaitLatch?.countDown()
             thread {
                 try {
@@ -138,6 +205,12 @@ object LocalAdbEngine {
             uiUpdateListener = null
         }
         isDiscovering = false
+        try {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        } catch (_: Throwable) {
+        }
         val mgr = nsdManager ?: return
         try {
             connectDiscoveryListener?.let { mgr.stopServiceDiscovery(it) }
@@ -215,7 +288,7 @@ object LocalAdbEngine {
                                 }
                             }
                             override fun onServiceLost() {
-                                if (isPairing) discoveredPairingPort = -1 else discoveredConnectPort = -1
+                                if (isPairing) discoveredPairingPort = -1
                             }
                             override fun onServiceInfoCallbackUnregistered() {}
                         }
@@ -247,6 +320,7 @@ object LocalAdbEngine {
     }
 
     private fun waitForConnectPortIfNeeded(context: Context) {
+        loadSavedState(context)
         if (discoveredConnectPort > 0 || isLoopbackTcp5555Ready()) return
         val latch = CountDownLatch(1)
         portWaitLatch = latch
@@ -317,18 +391,31 @@ object LocalAdbEngine {
         return sslCtx.socketFactory
     }
 
+    fun connectWithManualPort(context: Context, port: Int): Boolean {
+        if (port <= 0) return false
+        discoveredConnectPort = port
+        collectKernelIpv4Addresses().forEach { discoveredHosts.add(it) }
+        saveWorkingEndpoint(context, lastWorkingHost, port)
+        return testConnection(context)
+    }
+
     fun testConnection(context: Context): Boolean {
+        loadSavedState(context)
         waitForConnectPortIfNeeded(context)
         var out = runShellCommand(context, "echo S25_OK")
         if (!out.contains("S25_OK")) {
+            val stalePort = discoveredConnectPort
             discoveredConnectPort = -1
             waitForConnectPortIfNeeded(context)
+            if (discoveredConnectPort <= 0 && stalePort > 0) {
+                discoveredConnectPort = stalePort
+            }
             out = runShellCommand(context, "echo S25_OK")
         }
 
         isEngineConnected = out.contains("S25_OK")
         if (isEngineConnected) {
-            lastConnectHint = "Connected"
+            lastConnectHint = "Terhubung ($lastWorkingHost)"
             if (!isLoopbackTcp5555Ready() && discoveredConnectPort > 0) {
                 switchDaemonToTcp5555(context)
                 try { Thread.sleep(1000) } catch (_: Throwable) {}
@@ -338,10 +425,8 @@ object LocalAdbEngine {
                 }
             }
         } else {
-            lastConnectHint = if (discoveredConnectPort > 0) {
-                "Port $discoveredConnectPort terdeteksi, aktifkan Proses debug USB atau ulangi Setup Awal 1x."
-            } else {
-                "Port Debugging Nirkabel belum terdeteksi."
+            if (discoveredConnectPort <= 0) {
+                lastConnectHint = "Wi-Fi memblokir deteksi port otomatis. Masukkan 5 digit Port Koneksi."
             }
         }
         return isEngineConnected
@@ -361,7 +446,10 @@ object LocalAdbEngine {
     private fun switchDaemonToTcp5555(context: Context) {
         val port = discoveredConnectPort
         if (port <= 0) return
-        val hosts = linkedSetOf(lastWorkingHost, "127.0.0.1").apply { addAll(discoveredHosts) }
+        val hosts = linkedSetOf(lastWorkingHost, "127.0.0.1").apply {
+            addAll(collectKernelIpv4Addresses())
+            addAll(discoveredHosts)
+        }
         for (host in hosts) {
             try {
                 val factory = buildTlsSocketFactory(context)
@@ -405,26 +493,33 @@ object LocalAdbEngine {
     }
 
     fun runShellCommand(context: Context, command: String): String {
-        val hosts = linkedSetOf("127.0.0.1", lastWorkingHost).apply { addAll(discoveredHosts) }
+        val kernelIps = collectKernelIpv4Addresses()
+        val hosts = linkedSetOf(lastWorkingHost, "127.0.0.1").apply {
+            addAll(kernelIps)
+            addAll(discoveredHosts)
+        }
 
         // 1. Prioritaskan jalur lokal TCP 5555 (tetap jalan saat Wi-Fi dimatikan & pakai 5G)
         for (host in hosts) {
             try {
                 val result = Socket().use { raw ->
-                    raw.connect(InetSocketAddress(host, 5555), 900)
+                    raw.connect(InetSocketAddress(host, 5555), 800)
                     raw.soTimeout = 2500
                     executeAdbStream(context, raw, command)
                 }
-                lastWorkingHost = host
-                isEngineConnected = true
-                return result
+                if (result.isNotEmpty() || command.isEmpty()) {
+                    lastWorkingHost = host
+                    isEngineConnected = true
+                    return result
+                }
             } catch (_: Throwable) {
             }
         }
 
-        // 2. Jalur TLS Debugging Nirkabel pada port aktif (127.0.0.1 maupun IP Wi-Fi)
+        // 2. Jalur TLS Debugging Nirkabel pada port aktif (IP Wi-Fi maupun 127.0.0.1)
         val port = discoveredConnectPort
         if (port > 0) {
+            var lastTlsErr = ""
             for (host in hosts) {
                 try {
                     val factory = buildTlsSocketFactory(context)
@@ -436,10 +531,16 @@ object LocalAdbEngine {
                         tls.use { executeAdbStream(context, it, command) }
                     }
                     lastWorkingHost = host
+                    saveWorkingEndpoint(context, host, port)
                     isEngineConnected = true
                     return result
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    val msg = t.message ?: t.javaClass.simpleName
+                    lastTlsErr = "$host:$port ($msg)"
                 }
+            }
+            if (lastTlsErr.isNotBlank()) {
+                lastConnectHint = "Port $port gagal: $lastTlsErr. Cek nomor port terbaru atau ulangi Setup Awal (1x)."
             }
         }
 
@@ -534,7 +635,10 @@ object LocalAdbEngine {
     }
 
     fun pairWithCode(context: Context, port: Int, pairingCode: String): Pair<Boolean, String> {
-        val hosts = linkedSetOf("127.0.0.1").apply { addAll(discoveredHosts) }
+        val hosts = linkedSetOf("127.0.0.1").apply {
+            addAll(collectKernelIpv4Addresses())
+            addAll(discoveredHosts)
+        }
         var lastErr = "Pastikan Debugging Nirkabel aktif"
         for (host in hosts) {
             try {
