@@ -3,17 +3,18 @@ package com.s25.gamefocus
 import android.content.Context
 
 object ProfileStore {
-    private const val PREF_NAME = "s25_game_focus_v3_prefs"
+    private const val PREF_NAME = "s25_game_focus_v4_prefs"
 
     private const val KEY_SELECTED_GAME = "selected_game_pkg"
     private const val KEY_BLOCK_ALL = "block_all_mode"
     private const val KEY_UNBLOCKED_PKGS = "unblocked_packages"
     private const val KEY_EXTREME_MODE = "extreme_mode"
+    private const val KEY_BRIGHTNESS_LOCK = "brightness_lock"
+    private const val KEY_BRIGHTNESS_LEVEL = "brightness_level"
     private const val KEY_CLEAN_RAM = "clean_ram"
     private const val KEY_DND_MODE = "dnd_mode"
     private const val KEY_AUTO_LAUNCH = "auto_launch"
 
-    // Fail-safe system snapshot keys
     private const val KEY_SNAP_ACTIVE = "snap_active"
     private const val KEY_SNAP_GAME_PKG = "snap_game_pkg"
     private const val KEY_SNAP_MIN_RR = "snap_min_rr"
@@ -21,6 +22,8 @@ object ProfileStore {
     private const val KEY_SNAP_WIN_ANIM = "snap_win_anim"
     private const val KEY_SNAP_TRANS_ANIM = "snap_trans_anim"
     private const val KEY_SNAP_DUR_ANIM = "snap_dur_anim"
+    private const val KEY_SNAP_BRIGHT_MODE = "snap_bright_mode"
+    private const val KEY_SNAP_BRIGHT_VAL = "snap_bright_val"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -63,6 +66,20 @@ object ProfileStore {
         prefs(context).edit().putBoolean(KEY_EXTREME_MODE, enabled).apply()
     }
 
+    fun isBrightnessLock(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_BRIGHTNESS_LOCK, true)
+
+    fun setBrightnessLock(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_BRIGHTNESS_LOCK, enabled).apply()
+    }
+
+    fun getBrightnessLevel(context: Context): Int =
+        prefs(context).getInt(KEY_BRIGHTNESS_LEVEL, 85)
+
+    fun setBrightnessLevel(context: Context, percent: Int) {
+        prefs(context).edit().putInt(KEY_BRIGHTNESS_LEVEL, percent.coerceIn(30, 100)).apply()
+    }
+
     fun isCleanRam(context: Context): Boolean =
         prefs(context).getBoolean(KEY_CLEAN_RAM, true)
 
@@ -94,7 +111,9 @@ object ProfileStore {
         peakRr: String,
         winAnim: String,
         transAnim: String,
-        durAnim: String
+        durAnim: String,
+        brightMode: Int,
+        brightVal: Int
     ) {
         prefs(context).edit()
             .putBoolean(KEY_SNAP_ACTIVE, true)
@@ -104,6 +123,8 @@ object ProfileStore {
             .putString(KEY_SNAP_WIN_ANIM, winAnim)
             .putString(KEY_SNAP_TRANS_ANIM, transAnim)
             .putString(KEY_SNAP_DUR_ANIM, durAnim)
+            .putInt(KEY_SNAP_BRIGHT_MODE, brightMode)
+            .putInt(KEY_SNAP_BRIGHT_VAL, brightVal)
             .apply()
     }
 
@@ -115,7 +136,9 @@ object ProfileStore {
             "peakRr" to (p.getString(KEY_SNAP_PEAK_RR, "null") ?: "null"),
             "winAnim" to (p.getString(KEY_SNAP_WIN_ANIM, "1.0") ?: "1.0"),
             "transAnim" to (p.getString(KEY_SNAP_TRANS_ANIM, "1.0") ?: "1.0"),
-            "durAnim" to (p.getString(KEY_SNAP_DUR_ANIM, "1.0") ?: "1.0")
+            "durAnim" to (p.getString(KEY_SNAP_DUR_ANIM, "1.0") ?: "1.0"),
+            "brightMode" to p.getInt(KEY_SNAP_BRIGHT_MODE, 1).toString(),
+            "brightVal" to p.getInt(KEY_SNAP_BRIGHT_VAL, 128).toString()
         )
     }
 
