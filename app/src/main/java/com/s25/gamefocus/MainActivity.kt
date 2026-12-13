@@ -106,13 +106,9 @@ class MainActivity : AppCompatActivity() {
 
         buildProHudUi()
         restoreSavedProfile()
+        updateAdbStatusUi()
         refreshTelemetry()
         updateFocusUi(GameFirewallVpnService.isRunning || ProfileStore.isExtremeApplied(this))
-
-        LocalAdbEngine.startDiscovery(this) {
-            runOnUiThread { updateAdbStatusUi() }
-        }
-        checkAdbSilently()
     }
 
     override fun onResume() {
@@ -124,7 +120,7 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(stateReceiver, filter)
         }
         updateFocusUi(GameFirewallVpnService.isRunning || ProfileStore.isExtremeApplied(this))
-        checkAdbSilently()
+        updateAdbStatusUi()
         refreshTelemetry()
     }
 
@@ -310,7 +306,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#38BDF8"))
         }
         adbSubtitleText = TextView(this).apply {
-            text = "Memeriksa koneksi engine otomatis..."
+            text = "Ketuk '1-Klik Hubungkan' saat dibutuhkan (tidak dipindai otomatis)."
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, 6, 0, 16)
@@ -737,7 +733,7 @@ class MainActivity : AppCompatActivity() {
                 if (which == 0) {
                     AlertDialog.Builder(this)
                         .setTitle("Setup 1x Tanpa Kode (Via PC)")
-                        .setMessage("1. Hubungkan S25 Ultra ke PC lewat kabel USB.\n2. Jalankan perintah berikut di terminal/CMD PC:\n\nadb tcpip 5555\n\n3. Cabut kabel USB. Jalur lokal terkunci untuk 5G/4G hingga HP di-restart.")
+                        .setMessage("1. Hubungkan S25 Ultra ke PC lewat kabel USB.\n2. Jalankan perintah berikut di terminal/CMD PC:\n\n./adb tcpip 5555\n\n3. Cabut kabel USB. Jalur lokal terkunci untuk 5G/4G hingga HP di-restart.")
                         .setPositiveButton("Tes 1-Klik Sekarang") { _, _ -> oneClickConnectEngine() }
                         .setNegativeButton("Tutup", null)
                         .show()
@@ -1018,13 +1014,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun checkAdbSilently() {
-        thread {
-            LocalAdbEngine.testConnection(applicationContext)
-            runOnUiThread { updateAdbStatusUi() }
-        }
-    }
-
     private fun updateAdbStatusUi() {
         if (LocalAdbEngine.isEngineConnected) {
             adbMetricValue.text = "ACTIVE"
@@ -1037,7 +1026,7 @@ class MainActivity : AppCompatActivity() {
             adbSubtitleText.text = if (LocalAdbEngine.lastConnectHint.isNotBlank()) {
                 LocalAdbEngine.lastConnectHint
             } else {
-                "Ketuk '1-Klik Hubungkan' sebelum mematikan Wi-Fi (jika HP baru di-restart)."
+                "Ketuk '1-Klik Hubungkan' saat ingin mengaktifkan ADB Engine."
             }
             adbSubtitleText.setTextColor(Color.parseColor("#94A3B8"))
         }
