@@ -7,9 +7,9 @@ import android.util.Base64
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-import org.bouncycastle.math.ec.rfc8032.Ed25519
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.conscrypt.Conscrypt
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -224,14 +224,12 @@ object LocalAdbEngine {
         val input = DataInputStream(socket.getInputStream())
         val output = DataOutputStream(socket.getOutputStream())
 
-        // 1. Kirim handshake CNXN
         val banner = "host::features=shell_v2,cmd\u0000".toByteArray(Charsets.UTF_8)
         writePacket(output, CMD_CNXN, 0x01000001, 1048576, banner)
 
         val cnxnResp = readPacket(input)
         if (cnxnResp.cmd != CMD_CNXN) return ""
 
-        // 2. Buka saluran shell
         val localId = 1
         val dest = "shell:$command\u0000".toByteArray(Charsets.UTF_8)
         writePacket(output, CMD_OPEN, localId, 0, dest)
@@ -286,8 +284,8 @@ object LocalAdbEngine {
         val arg0 = bb.int
         val arg1 = bb.int
         val len = bb.int
-        bb.int // crc
-        bb.int // magic
+        bb.int
+        bb.int
         val data = if (len > 0) ByteArray(len).also { inp.readFully(it) } else ByteArray(0)
         return AdbPacket(cmd, arg0, arg1, data)
     }
@@ -305,29 +303,45 @@ object LocalAdbEngine {
                     ?: return Pair(false, "Gagal mengekspor kunci sesi TLS.")
 
                 val secretMaterial = pairingCode.toByteArray(Charsets.UTF_8) + exported
-                val hash = MessageDigest.getInstance("SHA-256").digest(secretMaterial)
+                val pwHash = MessageDigest.getInstance("SHA-512").digest(secretMaterial)
+                val wScalar = Ed25519Math.scalarFromLittleEndian(pwHash)
+                val wBytes = Ed25519Math.scalarToLittleEndian32(wScalar)
+
+                val xBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                val xScalar = Ed25519Math.scalarFromLittleEndian(xBytes)
+
+                val pointT = Ed25519Math.pointAdd(
+                    Ed25519Math.scalarMult(xScalar, Ed25519Math.basePoint()),
+                    Ed25519Math.scalarMult(wScalar, Ed25519Math.pointM())
+                )
+                val msgT = Ed25519Math.encodePoint(pointT)
 
                 val inp = DataInputStream(tls.inputStream)
                 val out = DataOutputStream(tls.outputStream)
 
-                // SPAKE25519 Key Exchange
-                val scalar = ByteArray(32).also { SecureRandom().nextBytes(it) }
-                val myPub = ByteArray(32)
-                Ed25519.scalarMultBase(scalar, 0, myPub, 0)
-                for (i in 0 until 32) myPub[i] = (myPub[i].toInt() xor hash[i].toInt()).toByte()
-
-                sendPairingPacket(out, 0, myPub)
+                sendPairingPacket(out, 0, msgT)
                 val serverPkt = readPairingPacket(inp)
                 if (serverPkt.first != 0 || serverPkt.second.size != 32) {
                     return Pair(false, "Kode pairing ditolak perangkat.")
                 }
 
-                val shared = ByteArray(32)
-                val peerPoint = ByteArray(32)
-                for (i in 0 until 32) peerPoint[i] = (serverPkt.second[i].toInt() xor hash[i].toInt()).toByte()
-                Ed25519.scalarMult(scalar, 0, peerPoint, 0, shared, 0)
+                val msgS = serverPkt.second
+                val pointS = Ed25519Math.decodePoint(msgS)
+                val wN = Ed25519Math.scalarMult(wScalar, Ed25519Math.pointN())
+                val sMinusWN = Ed25519Math.pointAdd(pointS, Ed25519Math.pointNegate(wN))
+                val pointK = Ed25519Math.scalarMult(xScalar, sMinusWN)
+                val msgK = Ed25519Math.encodePoint(pointK)
 
-                val aesKey = MessageDigest.getInstance("SHA-256").digest(shared).copyOf(16)
+                val transcript = ByteArrayOutputStream().apply {
+                    writeLengthPrefixed("adb pairing client".toByteArray(Charsets.UTF_8))
+                    writeLengthPrefixed("adb pairing server".toByteArray(Charsets.UTF_8))
+                    writeLengthPrefixed(msgT)
+                    writeLengthPrefixed(msgS)
+                    writeLengthPrefixed(msgK)
+                    writeLengthPrefixed(wBytes)
+                }.toByteArray()
+
+                val aesKey = MessageDigest.getInstance("SHA-512").digest(transcript).copyOf(16)
                 val peerInfo = buildAndroidRsaPeerInfo(context)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, ByteArray(12)))
@@ -347,6 +361,12 @@ object LocalAdbEngine {
         }
     }
 
+    private fun ByteArrayOutputStream.writeLengthPrefixed(data: ByteArray) {
+        val lenBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(data.size.toLong()).array()
+        write(lenBytes)
+        write(data)
+    }
+
     private fun sendPairingPacket(out: DataOutputStream, type: Int, payload: ByteArray) {
         val hdr = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN).apply {
             put(1.toByte())
@@ -362,7 +382,7 @@ object LocalAdbEngine {
         val hdr = ByteArray(6)
         inp.readFully(hdr)
         val bb = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
-        bb.get() // version
+        bb.get()
         val type = bb.get().toInt()
         val len = bb.int
         val data = ByteArray(len).also { inp.readFully(it) }
@@ -402,5 +422,127 @@ object LocalAdbEngine {
             out[idx++] = raw[i]
         }
         return out
+    }
+
+    private object Ed25519Math {
+        data class Point(val x: BigInteger, val y: BigInteger)
+
+        private val P: BigInteger = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
+        private val L: BigInteger = BigInteger.ONE.shiftLeft(252)
+            .add(BigInteger("27742317777372353535851937790883648493"))
+        private val D: BigInteger = BigInteger.valueOf(-121665)
+            .multiply(BigInteger.valueOf(121666).modInverse(P)).mod(P)
+        private val SQRT_M1: BigInteger = BigInteger.valueOf(2)
+            .modPow(P.subtract(BigInteger.ONE).shiftRight(2), P)
+        private val EXP_P5_8: BigInteger = P.subtract(BigInteger.valueOf(5)).shiftRight(3)
+
+        private val IDENTITY = Point(BigInteger.ZERO, BigInteger.ONE)
+
+        private val BASE: Point by lazy {
+            val by = BigInteger.valueOf(4).multiply(BigInteger.valueOf(5).modInverse(P)).mod(P)
+            val bx = recoverX(by, false)
+            Point(bx, by)
+        }
+
+        private val M_POINT: Point by lazy {
+            decodePoint(hexToBytes("5ada7e4bf6ddd9adb6626d32131c6b5c51a1e347a3478f53cfcf441b88eed12e"))
+        }
+
+        private val N_POINT: Point by lazy {
+            decodePoint(hexToBytes("10e3df0ae37d8e7a99b5fe74b44672103dbddcbd06af680d71329a11693bc778"))
+        }
+
+        fun basePoint(): Point = BASE
+        fun pointM(): Point = M_POINT
+        fun pointN(): Point = N_POINT
+
+        fun scalarFromLittleEndian(leBytes: ByteArray): BigInteger {
+            val be = ByteArray(leBytes.size)
+            for (i in leBytes.indices) be[i] = leBytes[leBytes.size - 1 - i]
+            return BigInteger(1, be).mod(L)
+        }
+
+        fun scalarToLittleEndian32(s: BigInteger): ByteArray {
+            val modS = s.mod(L)
+            val out = ByteArray(32)
+            for (i in 0 until 32) {
+                out[i] = modS.shiftRight(i * 8).toByte()
+            }
+            return out
+        }
+
+        fun encodePoint(pt: Point): ByteArray {
+            val out = ByteArray(32)
+            val yNorm = pt.y.mod(P)
+            val xNorm = pt.x.mod(P)
+            for (i in 0 until 32) {
+                out[i] = yNorm.shiftRight(i * 8).toByte()
+            }
+            if (xNorm.testBit(0)) {
+                out[31] = (out[31].toInt() or 0x80).toByte()
+            }
+            return out
+        }
+
+        fun decodePoint(encoded: ByteArray): Point {
+            val copy = encoded.copyOf(32)
+            val xOdd = ((copy[31].toInt() ushr 7) and 1) == 1
+            copy[31] = (copy[31].toInt() and 0x7F).toByte()
+            val be = ByteArray(32)
+            for (i in 0 until 32) be[i] = copy[31 - i]
+            val y = BigInteger(1, be).mod(P)
+            val x = recoverX(y, xOdd)
+            return Point(x, y)
+        }
+
+        private fun recoverX(y: BigInteger, odd: Boolean): BigInteger {
+            val y2 = y.multiply(y).mod(P)
+            val u = y2.subtract(BigInteger.ONE).mod(P)
+            val v = D.multiply(y2).add(BigInteger.ONE).mod(P)
+            val v3 = v.pow(3).mod(P)
+            val v7 = v3.multiply(v3).multiply(v).mod(P)
+            var x = u.multiply(v3).mod(P).multiply(u.multiply(v7).mod(P).modPow(EXP_P5_8, P)).mod(P)
+            val check = v.multiply(x).mod(P).multiply(x).mod(P)
+            if (check != u) {
+                x = x.multiply(SQRT_M1).mod(P)
+            }
+            if (x.testBit(0) != odd) {
+                x = P.subtract(x).mod(P)
+            }
+            return x
+        }
+
+        fun pointNegate(pt: Point): Point = Point(P.subtract(pt.x).mod(P), pt.y.mod(P))
+
+        fun pointAdd(p1: Point, p2: Point): Point {
+            val a = p1.x.multiply(p2.x).mod(P)
+            val b = p1.y.multiply(p2.y).mod(P)
+            val c = D.multiply(a).mod(P).multiply(b).mod(P)
+            val xNum = p1.x.multiply(p2.y).add(p1.y.multiply(p2.x)).mod(P)
+            val xDen = BigInteger.ONE.add(c).mod(P).modInverse(P)
+            val yNum = b.add(a).mod(P)
+            val yDen = BigInteger.ONE.subtract(c).mod(P).modInverse(P)
+            return Point(xNum.multiply(xDen).mod(P), yNum.multiply(yDen).mod(P))
+        }
+
+        fun scalarMult(k: BigInteger, base: Point): Point {
+            var acc = IDENTITY
+            val scalar = k.mod(L)
+            for (i in scalar.bitLength() - 1 downTo 0) {
+                acc = pointAdd(acc, acc)
+                if (scalar.testBit(i)) {
+                    acc = pointAdd(acc, base)
+                }
+            }
+            return acc
+        }
+
+        private fun hexToBytes(hex: String): ByteArray {
+            val out = ByteArray(hex.length / 2)
+            for (i in out.indices) {
+                out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            return out
+        }
     }
 }
