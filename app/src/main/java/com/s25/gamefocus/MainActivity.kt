@@ -654,22 +654,68 @@ class MainActivity : AppCompatActivity() {
                 updateAdbStatusUi()
                 if (ok) {
                     Toast.makeText(this, "Engine terhubung! Siap dipakai di Wi-Fi maupun 5G/4G.", Toast.LENGTH_SHORT).show()
-                } else if (LocalAdbEngine.discoveredConnectPort > 0) {
-                    Toast.makeText(
-                        this,
-                        LocalAdbEngine.lastConnectHint,
-                        Toast.LENGTH_LONG
-                    ).show()
                 } else {
-                    Toast.makeText(
-                        this,
-                        "Sambungkan Wi-Fi sebentar dan pastikan 'Proses debug nirkabel' menyala.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    openDeveloperOptions()
+                    showManualConnectPortDialog()
                 }
             }
         }
+    }
+
+    private fun showManualConnectPortDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+        val hintMsg = if (LocalAdbEngine.lastConnectHint.isNotBlank()) {
+            "${LocalAdbEngine.lastConnectHint}\n\nMasukkan 5 angka terakhir pada bagian 'Alamat IP & Port' di menu Proses debug nirkabel (tanpa kode pairing):"
+        } else {
+            "Masukkan 5 angka terakhir pada bagian 'Alamat IP & Port' di menu Proses debug nirkabel (tanpa kode pairing):"
+        }
+        val info = TextView(this).apply {
+            text = hintMsg
+            textSize = 12.5f
+            setPadding(0, 0, 0, 16)
+        }
+        val portInput = EditText(this).apply {
+            hint = "Contoh: 44381"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            if (LocalAdbEngine.discoveredConnectPort > 0) {
+                setText(LocalAdbEngine.discoveredConnectPort.toString())
+            }
+        }
+        box.addView(info)
+        box.addView(portInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Port Koneksi Debugging Nirkabel")
+            .setView(box)
+            .setPositiveButton("Hubungkan") { _, _ ->
+                val port = portInput.text.toString().trim().toIntOrNull() ?: -1
+                if (port <= 0) {
+                    Toast.makeText(this, "Masukkan 5 digit nomor port koneksi.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                btnOneClickAdb.isEnabled = false
+                btnOneClickAdb.text = "⏳ Menghubungkan..."
+                thread {
+                    val ok = LocalAdbEngine.connectWithManualPort(applicationContext, port)
+                    runOnUiThread {
+                        btnOneClickAdb.isEnabled = true
+                        btnOneClickAdb.text = "⚡ 1-Klik Hubungkan"
+                        updateAdbStatusUi()
+                        if (ok) {
+                            Toast.makeText(this, "Berhasil terhubung ke port $port!", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, LocalAdbEngine.lastConnectHint, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .setNeutralButton("Cek Port di Pengaturan") { _, _ ->
+                openDeveloperOptions()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun openDeveloperOptions() {
@@ -988,7 +1034,11 @@ class MainActivity : AppCompatActivity() {
         } else {
             adbMetricValue.text = "READY"
             adbMetricValue.setTextColor(Color.parseColor("#FBBF24"))
-            adbSubtitleText.text = "Ketuk '1-Klik Hubungkan' sebelum mematikan Wi-Fi (jika HP baru di-restart)."
+            adbSubtitleText.text = if (LocalAdbEngine.lastConnectHint.isNotBlank()) {
+                LocalAdbEngine.lastConnectHint
+            } else {
+                "Ketuk '1-Klik Hubungkan' sebelum mematikan Wi-Fi (jika HP baru di-restart)."
+            }
             adbSubtitleText.setTextColor(Color.parseColor("#94A3B8"))
         }
     }
